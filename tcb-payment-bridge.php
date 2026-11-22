@@ -2,8 +2,8 @@
 /*
 Plugin Name: TCB Custom Checkout Bridge
 Plugin URI: https://github.com/fareed-rifaideen-ecom/tcb-payment-bridge
-Description: Custom checkout bridge with dynamic pricing, CSV exports, Trash/Restore, branded HTML emails with test sender, PIN-protected FOH frontend portal, and deadline enforcement.
-Version: 6.2
+Description: Custom checkout bridge with dynamic pricing, CSV exports, Trash/Restore, Media Library logo uploader, branded HTML emails with test sender, PIN-protected FOH frontend portal, and deadline enforcement.
+Version: 6.3
 Author: Fareed M Rifaideen
 */
 
@@ -53,9 +53,16 @@ function tcb_create_local_transaction_table() {
 }
 
 // ==========================================
-// 2. ADMIN MENUS & ORDER DASHBOARD
+// 2. ADMIN MENUS, ASSETS & ORDER DASHBOARD
 // ==========================================
 add_action('admin_menu', 'tcb_register_admin_menus');
+add_action('admin_enqueue_scripts', 'tcb_enqueue_admin_media');
+
+function tcb_enqueue_admin_media() {
+    if (isset($_GET['page']) && $_GET['page'] === 'tcb-settings') {
+        wp_enqueue_media();
+    }
+}
 
 function tcb_register_admin_menus() {
     add_menu_page('Catering Orders', 'Catering Orders', 'manage_options', 'tcb-turkey-orders', 'tcb_render_order_dashboard', 'dashicons-list-view', 56);
@@ -227,7 +234,8 @@ function tcb_handle_delete_order_permanent() {
 // ==========================================
 function tcb_get_email_defaults() {
     return array(
-        'logo_url'         => 'https://thecyclebistro.com/wp-content/uploads/2025/04/CycleBistro_Logo.png.png',
+        'logo_url'         => '',
+        'logo_width'       => 160,
         'from_name'        => 'The Cycle Bistro',
         'from_email'       => 'foh@thecyclebistro.com',
         'reply_to'         => 'foh@thecyclebistro.com',
@@ -249,6 +257,13 @@ function tcb_sanitize_pin($val) {
     return !empty($clean) ? $clean : '2026';
 }
 
+function tcb_sanitize_logo_width($val) {
+    $w = intval($val);
+    if ($w < 80)  { return 80; }
+    if ($w > 300) { return 300; }
+    return $w;
+}
+
 add_action('admin_init', 'tcb_register_settings');
 
 function tcb_register_settings() {
@@ -256,6 +271,7 @@ function tcb_register_settings() {
     register_setting('tcb_settings_group', 'tcb_foh_portal_pin', array('sanitize_callback' => 'tcb_sanitize_pin'));
 
     register_setting('tcb_settings_group', 'tcb_email_logo_url', array('sanitize_callback' => 'esc_url_raw'));
+    register_setting('tcb_settings_group', 'tcb_email_logo_width', array('sanitize_callback' => 'tcb_sanitize_logo_width'));
     register_setting('tcb_settings_group', 'tcb_email_from_name', array('sanitize_callback' => 'sanitize_text_field'));
     register_setting('tcb_settings_group', 'tcb_email_from_address', array('sanitize_callback' => 'sanitize_email'));
     register_setting('tcb_settings_group', 'tcb_email_reply_to', array('sanitize_callback' => 'sanitize_email'));
@@ -277,6 +293,7 @@ function tcb_render_settings_page() {
     $foh_pin          = get_option('tcb_foh_portal_pin', $defaults['foh_pin']);
 
     $logo_url         = get_option('tcb_email_logo_url', $defaults['logo_url']);
+    $logo_width       = (int) get_option('tcb_email_logo_width', $defaults['logo_width']);
     $from_name        = get_option('tcb_email_from_name', $defaults['from_name']);
     $from_email       = get_option('tcb_email_from_address', $defaults['from_email']);
     $reply_to         = get_option('tcb_email_reply_to', $defaults['reply_to']);
@@ -288,16 +305,26 @@ function tcb_render_settings_page() {
     $customer_enabled = get_option('tcb_enable_customer_email', 'yes');
     $customer_subject = get_option('tcb_customer_email_subject', $defaults['customer_subject']);
     $customer_body    = get_option('tcb_customer_email_body', $defaults['customer_body']);
+
+    // Read one-time test email diagnostic report if present
+    $report_key = 'tcb_test_email_report_' . get_current_user_id();
+    $report     = get_transient($report_key);
+    if ($report) {
+        delete_transient($report_key);
+    }
     ?>
     <div class="wrap">
         <h1>Bridge, Email &amp; FOH Portal Settings</h1>
 
-        <?php if (isset($_GET['test_email'])) : ?>
-            <?php if ($_GET['test_email'] === 'sent') : ?>
-                <div class="notice notice-success is-dismissible"><p>Test email sent to <strong><?php echo esc_html(sanitize_email($_GET['to'] ?? '')); ?></strong>. Check your inbox (and spam folder if testing SMTP).</p></div>
-            <?php else : ?>
-                <div class="notice notice-error is-dismissible"><p>Could not send test email. Please enter a valid email address and check your WordPress mail/SMTP settings.</p></div>
-            <?php endif; ?>
+        <?php if (!empty($report) && is_array($report)) : ?>
+            <div class="notice <?php echo !empty($report['all_ok']) ? 'notice-success' : 'notice-warning'; ?> is-dismissible">
+                <p><strong>Test Email Report (To: <?php echo esc_html($report['to']); ?>)</strong></p>
+                <ul style="margin:0 0 10px 18px; list-style:disc;">
+                    <?php foreach ($report['items'] as $item) : ?>
+                        <li><?php echo esc_html($item); ?></li>
+                    <?php endforeach; ?>
+                </ul>
+            </div>
         <?php endif; ?>
 
         <div style="background:#fff; border-left:4px solid #176b3b; padding:12px 16px; margin:15px 0; box-shadow:0 1px 1px rgba(0,0,0,.04);">
@@ -347,10 +374,26 @@ function tcb_render_settings_page() {
             <h2 class="title">Email Branding &amp; Sender Settings</h2>
             <table class="form-table">
                 <tr valign="top">
-                    <th scope="row"><label for="tcb_email_logo_url">Email Header Logo URL</label></th>
+                    <th scope="row"><label for="tcb_email_logo_url">Email &amp; FOH Header Logo</label></th>
                     <td>
-                        <input type="url" name="tcb_email_logo_url" id="tcb_email_logo_url" value="<?php echo esc_attr($logo_url); ?>" class="regular-text" style="width: 100%; max-width: 600px;" />
-                        <p class="description">Displayed at 180px wide on desktop and 150px wide on mobile inside HTML emails.</p>
+                        <div id="tcb-logo-preview-wrap" style="margin-bottom:10px; <?php echo empty($logo_url) ? 'display:none;' : ''; ?>">
+                            <div style="display:inline-block; background:#ffffff; border:1px dashed #c3c4c7; border-radius:8px; padding:12px 18px;">
+                                <img id="tcb-logo-preview" src="<?php echo esc_url($logo_url); ?>" alt="Logo Preview" style="display:block; width:<?php echo esc_attr($logo_width); ?>px; max-width:100%; height:auto;" />
+                            </div>
+                        </div>
+                        <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
+                            <input type="url" name="tcb_email_logo_url" id="tcb_email_logo_url" value="<?php echo esc_attr($logo_url); ?>" class="regular-text" style="width: 100%; max-width: 440px;" placeholder="Upload or select a logo from Media Library" />
+                            <button type="button" class="button button-secondary" id="tcb-upload-logo-btn">Upload / Choose Logo</button>
+                            <button type="button" class="button" id="tcb-remove-logo-btn" style="color:#b32d2e; <?php echo empty($logo_url) ? 'display:none;' : ''; ?>">Remove</button>
+                        </div>
+                        <p class="description">Tip: For best display across Gmail and Outlook, upload a clean JPG (on a white background) or standard 24-bit PNG around 320px to 400px wide.</p>
+                    </td>
+                </tr>
+                <tr valign="top">
+                    <th scope="row"><label for="tcb_email_logo_width">Logo Display Width (px)</label></th>
+                    <td>
+                        <input type="number" name="tcb_email_logo_width" id="tcb_email_logo_width" value="<?php echo esc_attr($logo_width); ?>" min="80" max="300" step="5" style="width:90px;" /> px
+                        <p class="description">Recommended: <code>140</code> to <code>180</code> px. Scales automatically on mobile screens.</p>
                     </td>
                 </tr>
                 <tr valign="top">
@@ -460,6 +503,7 @@ function tcb_render_settings_page() {
                         <th scope="row" style="width:160px;"><label for="tcb_test_email_to">Send Test To</label></th>
                         <td>
                             <input type="email" name="tcb_test_email_to" id="tcb_test_email_to" value="<?php echo esc_attr($current_user->user_email); ?>" class="regular-text" required />
+                            <p class="description">Both test templates will be sent to this address (or select one template below).</p>
                         </td>
                     </tr>
                     <tr>
@@ -479,6 +523,50 @@ function tcb_render_settings_page() {
             </form>
         </div>
     </div>
+
+    <script>
+    jQuery(document).ready(function($){
+        var mediaFrame;
+        $('#tcb-upload-logo-btn').on('click', function(e){
+            e.preventDefault();
+            if (mediaFrame) {
+                mediaFrame.open();
+                return;
+            }
+            mediaFrame = wp.media({
+                title: 'Select or Upload Email Logo',
+                button: { text: 'Use This Logo' },
+                library: { type: 'image' },
+                multiple: false
+            });
+            mediaFrame.on('select', function(){
+                var attachment = mediaFrame.state().get('selection').first().toJSON();
+                if (attachment && attachment.url) {
+                    $('#tcb_email_logo_url').val(attachment.url);
+                    $('#tcb-logo-preview').attr('src', attachment.url);
+                    $('#tcb-logo-preview-wrap').show();
+                    $('#tcb-remove-logo-btn').show();
+                }
+            });
+            mediaFrame.open();
+        });
+
+        $('#tcb-remove-logo-btn').on('click', function(e){
+            e.preventDefault();
+            $('#tcb_email_logo_url').val('');
+            $('#tcb-logo-preview').attr('src', '');
+            $('#tcb-logo-preview-wrap').hide();
+            $(this).hide();
+        });
+
+        $('#tcb_email_logo_width').on('input change', function(){
+            var w = parseInt($(this).val(), 10);
+            if (w >= 80 && w <= 300) {
+                $('#tcb-logo-preview').css('width', w + 'px');
+            }
+        });
+    });
+    </script>
     <?php
 }
 
@@ -492,9 +580,15 @@ function tcb_handle_send_test_email() {
 
     $to_email = isset($_POST['tcb_test_email_to']) ? sanitize_email($_POST['tcb_test_email_to']) : '';
     $type     = isset($_POST['tcb_test_email_type']) ? sanitize_text_field($_POST['tcb_test_email_type']) : 'both';
+    $report_key = 'tcb_test_email_report_' . get_current_user_id();
 
     if (empty($to_email) || !is_email($to_email)) {
-        wp_redirect(admin_url('admin.php?page=tcb-settings&test_email=error'));
+        set_transient($report_key, array(
+            'to'     => $to_email,
+            'all_ok' => false,
+            'items'  => array('Invalid email address provided.'),
+        ), 60);
+        wp_redirect(admin_url('admin.php?page=tcb-settings'));
         exit;
     }
 
@@ -502,7 +596,7 @@ function tcb_handle_send_test_email() {
         'order_ref'       => 'TCB-TEST2026',
         'item_name'       => 'Turkey Takeaway 2026',
         'customer_name'   => 'Alex Sample',
-        'customer_email'  => $to_email,
+        'customer_email'  => 'sample.customer@example.com',
         'customer_phone'  => '+971 50 000 0000',
         'preferred_date'  => '2026-12-24 at 14:00',
         'notes'           => 'Test order note: Please pack gravy separately. No nuts.',
@@ -514,22 +608,52 @@ function tcb_handle_send_test_email() {
         'status'          => 'Paid - CAPTURED (Test)',
     );
 
-    $sent_admin = true;
-    $sent_cust  = true;
+    $last_mail_error = '';
+    $capture_error = function($wp_error) use (&$last_mail_error) {
+        if (is_wp_error($wp_error)) {
+            $last_mail_error = $wp_error->get_error_message();
+        }
+    };
+    add_action('wp_mail_failed', $capture_error);
+
+    $items  = array();
+    $all_ok = true;
 
     if ($type === 'both' || $type === 'admin') {
-        $sent_admin = tcb_send_admin_order_email($sample_order, $to_email);
-    }
-    if ($type === 'both' || $type === 'customer') {
-        $sent_cust = tcb_send_customer_order_email($sample_order, $to_email, true);
+        $last_mail_error = '';
+        $ok = tcb_send_admin_order_email($sample_order, $to_email, true);
+        if ($ok) {
+            $items[] = 'Team New Order Email: Sent successfully ([TEST - Team] subject).';
+        } else {
+            $all_ok = false;
+            $items[] = 'Team New Order Email: Failed' . ($last_mail_error ? ' (' . $last_mail_error . ')' : '.');
+        }
     }
 
-    $status_param = ($sent_admin && $sent_cust) ? 'sent' : 'error';
-    wp_redirect(add_query_arg(array(
-        'page'       => 'tcb-settings',
-        'test_email' => $status_param,
-        'to'         => rawurlencode($to_email),
-    ), admin_url('admin.php')));
+    if ($type === 'both') {
+        usleep(400000); // Short 0.4s pause so SMTP relays do not throttle back-to-back test sends
+    }
+
+    if ($type === 'both' || $type === 'customer') {
+        $last_mail_error = '';
+        $ok = tcb_send_customer_order_email($sample_order, $to_email, true, true);
+        if ($ok) {
+            $items[] = 'Customer Confirmation Email: Sent successfully ([TEST - Customer] subject).';
+        } else {
+            $all_ok = false;
+            $items[] = 'Customer Confirmation Email: Failed' . ($last_mail_error ? ' (' . $last_mail_error . ')' : '.');
+        }
+    }
+
+    remove_action('wp_mail_failed', $capture_error);
+
+    set_transient($report_key, array(
+        'to'     => $to_email,
+        'all_ok' => $all_ok,
+        'items'  => $items,
+    ), 60);
+
+    wp_redirect(admin_url('admin.php?page=tcb-settings'));
     exit;
 }
 
@@ -539,7 +663,6 @@ function tcb_export_orders_csv() {
     if (!current_user_can('manage_options')) { wp_die('Unauthorized'); }
     global $wpdb;
     $table_name = $wpdb->prefix . 'tcb_transactions';
-    // Only export active (non-trashed) orders
     $results = $wpdb->get_results("SELECT * FROM $table_name WHERE is_trashed = 0 ORDER BY order_date DESC", ARRAY_A);
 
     header('Content-Type: text/csv; charset=utf-8');
@@ -943,12 +1066,24 @@ function tcb_replace_email_placeholders($template, $order_data, $for_html = true
 
 // Wrap editable HTML body in a branded, mobile-optimized email container
 function tcb_wrap_html_email($title, $inner_html) {
-    $defaults = tcb_get_email_defaults();
-    $logo_url = get_option('tcb_email_logo_url', $defaults['logo_url']);
+    $defaults   = tcb_get_email_defaults();
+    $logo_url   = get_option('tcb_email_logo_url', $defaults['logo_url']);
+    $logo_width = tcb_sanitize_logo_width(get_option('tcb_email_logo_width', $defaults['logo_width']));
+    $mobile_w   = min($logo_width, 145);
 
-    $logo_markup = '';
+    $header_markup = '';
     if (!empty($logo_url)) {
-        $logo_markup = '<img src="' . esc_url($logo_url) . '" alt="The Cycle Bistro" width="180" class="tcb-logo" style="display:block; margin:0 auto; width:180px; max-width:100%; height:auto; border:0; outline:none; text-decoration:none;">';
+        $header_markup = '<tr>
+            <td align="center" style="background-color:#ffffff; padding:24px 24px 18px; border-bottom:4px solid #176b3b;">
+              <img src="' . esc_url($logo_url) . '" alt="The Cycle Bistro" width="' . esc_attr($logo_width) . '" class="tcb-logo" style="display:block; margin:0 auto; width:' . esc_attr($logo_width) . 'px; max-width:100%; height:auto; border:0; outline:none; text-decoration:none;">
+            </td>
+          </tr>';
+    } else {
+        $header_markup = '<tr>
+            <td align="center" style="background-color:#176b3b; padding:22px 24px; color:#ffffff; font-size:20px; font-weight:800; letter-spacing:0.02em;">
+              The Cycle Bistro
+            </td>
+          </tr>';
     }
 
     return '<!DOCTYPE html>
@@ -961,7 +1096,7 @@ function tcb_wrap_html_email($title, $inner_html) {
   @media only screen and (max-width: 600px) {
     .tcb-email-container { width: 100% !important; border-radius: 0 !important; }
     .tcb-email-pad { padding: 22px 18px !important; }
-    .tcb-logo { width: 150px !important; }
+    .tcb-logo { width: ' . esc_attr($mobile_w) . 'px !important; height: auto !important; }
   }
 </style>
 </head>
@@ -970,11 +1105,7 @@ function tcb_wrap_html_email($title, $inner_html) {
     <tr>
       <td align="center">
         <table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" class="tcb-email-container" style="width:600px; max-width:100%; background-color:#ffffff; border-radius:16px; overflow:hidden; border:1px solid #dce8d2;">
-          <tr>
-            <td align="center" style="background-color:#ffffff; padding:26px 24px 20px; border-bottom:4px solid #176b3b;">
-              ' . $logo_markup . '
-            </td>
-          </tr>
+          ' . $header_markup . '
           <tr>
             <td class="tcb-email-pad" style="padding:30px 32px; font-size:15px; line-height:1.6; color:#272329;">
               <h2 style="margin:0 0 18px; font-size:22px; line-height:1.25; color:#176b3b;">' . esc_html($title) . '</h2>
@@ -999,17 +1130,24 @@ function tcb_clean_header_value($str) {
     return trim(str_replace(array("\r", "\n"), '', (string) $str));
 }
 
-function tcb_send_admin_order_email($order_data, $override_to = '') {
+function tcb_send_admin_order_email($order_data, $override_to = '', $is_test = false) {
     $defaults   = tcb_get_email_defaults();
     $from_name  = tcb_clean_header_value(get_option('tcb_email_from_name', $defaults['from_name']));
     $from_email = sanitize_email(get_option('tcb_email_from_address', $defaults['from_email']));
+    $reply_to   = sanitize_email(get_option('tcb_email_reply_to', $defaults['reply_to']));
+
     if (empty($from_email)) { $from_email = 'foh@thecyclebistro.com'; }
+    if (empty($reply_to))   { $reply_to   = $from_email; }
 
     if (!empty($override_to)) {
-        $admin_to = array(sanitize_email($override_to));
+        $admin_to = sanitize_email($override_to);
+        $admin_to_list = array(strtolower($admin_to));
     } else {
         $emails_option = get_option('tcb_notification_emails', $defaults['admin_emails']);
-        $admin_to = array_filter(array_map('sanitize_email', array_map('trim', explode(',', $emails_option))));
+        $parsed = array_filter(array_map('sanitize_email', array_map('trim', explode(',', $emails_option))));
+        if (empty($parsed)) { return false; }
+        $admin_to = $parsed;
+        $admin_to_list = array_map('strtolower', $parsed);
     }
 
     if (empty($admin_to)) { return false; }
@@ -1018,23 +1156,31 @@ function tcb_send_admin_order_email($order_data, $override_to = '') {
     $admin_body_tpl    = get_option('tcb_admin_email_body', $defaults['admin_body']);
 
     $admin_subject = tcb_replace_email_placeholders($admin_subject_tpl, $order_data, false, true);
-    $admin_body    = wpautop(tcb_replace_email_placeholders($admin_body_tpl, $order_data, true, true));
-    $admin_html    = tcb_wrap_html_email('New Order Confirmed', $admin_body);
+    if ($is_test) {
+        $admin_subject = '[TEST - Team] ' . $admin_subject;
+    }
+
+    $admin_body = wpautop(tcb_replace_email_placeholders($admin_body_tpl, $order_data, true, true));
+    $admin_html = tcb_wrap_html_email('New Order Confirmed', $admin_body);
 
     $admin_headers = array(
         'Content-Type: text/html; charset=UTF-8',
         'From: ' . $from_name . ' <' . $from_email . '>',
     );
 
-    if (!empty($order_data['customer_email']) && is_email($order_data['customer_email'])) {
+    // Only set Reply-To to customer if not a test and customer email is not in the team recipient list
+    $cust_email = isset($order_data['customer_email']) ? sanitize_email($order_data['customer_email']) : '';
+    if (!$is_test && !empty($cust_email) && is_email($cust_email) && !in_array(strtolower($cust_email), $admin_to_list, true)) {
         $cust_name_clean = tcb_clean_header_value($order_data['customer_name']);
-        $admin_headers[] = 'Reply-To: ' . $cust_name_clean . ' <' . sanitize_email($order_data['customer_email']) . '>';
+        $admin_headers[] = 'Reply-To: ' . $cust_name_clean . ' <' . $cust_email . '>';
+    } else {
+        $admin_headers[] = 'Reply-To: ' . $from_name . ' <' . $reply_to . '>';
     }
 
     return wp_mail($admin_to, $admin_subject, $admin_html, $admin_headers);
 }
 
-function tcb_send_customer_order_email($order_data, $override_to = '', $force_send = false) {
+function tcb_send_customer_order_email($order_data, $override_to = '', $force_send = false, $is_test = false) {
     $defaults               = tcb_get_email_defaults();
     $customer_email_enabled = get_option('tcb_enable_customer_email', 'yes');
 
@@ -1054,8 +1200,12 @@ function tcb_send_customer_order_email($order_data, $override_to = '', $force_se
     $cust_body_tpl    = get_option('tcb_customer_email_body', $defaults['customer_body']);
 
     $cust_subject = tcb_replace_email_placeholders($cust_subject_tpl, $order_data, false, false);
-    $cust_body    = wpautop(tcb_replace_email_placeholders($cust_body_tpl, $order_data, true, false));
-    $cust_html    = tcb_wrap_html_email('Order Confirmation', $cust_body);
+    if ($is_test) {
+        $cust_subject = '[TEST - Customer] ' . $cust_subject;
+    }
+
+    $cust_body = wpautop(tcb_replace_email_placeholders($cust_body_tpl, $order_data, true, false));
+    $cust_html = tcb_wrap_html_email('Order Confirmation', $cust_body);
 
     $cust_headers = array(
         'Content-Type: text/html; charset=UTF-8',
@@ -1166,7 +1316,7 @@ function tcb_render_foh_portal() {
       .tcb-foh * { box-sizing:border-box; }
       .tcb-foh-card { background:#fff; border:1px solid var(--line); border-radius:20px; padding:32px 26px; box-shadow:0 18px 48px rgba(23,107,59,.10); }
       .tcb-foh-lock { max-width:420px; margin:30px auto; text-align:center; }
-      .tcb-foh-lock img { width:165px; max-width:100%; height:auto; margin:0 auto 18px; display:block; }
+      .tcb-foh-lock img { width:160px; max-width:100%; height:auto; margin:0 auto 18px; display:block; }
       .tcb-foh-lock h2 { margin:0 0 8px; font-size:24px; color:var(--g); }
       .tcb-foh-lock p { margin:0 0 22px; color:var(--mut); font-size:14px; }
       .tcb-foh-pin-input { width:100%; padding:14px 16px; border:2px solid var(--line); border-radius:12px; font-size:20px; font-weight:700; text-align:center; letter-spacing:.25em; margin-bottom:14px; }
@@ -1180,7 +1330,7 @@ function tcb_render_foh_portal() {
 
       .tcb-foh-top { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:16px; padding-bottom:18px; border-bottom:1px solid var(--line); margin-bottom:20px; }
       .tcb-foh-brand { display:flex; align-items:center; gap:14px; }
-      .tcb-foh-brand img { width:125px; height:auto; display:block; }
+      .tcb-foh-brand img { width:120px; height:auto; display:block; }
       .tcb-foh-brand h2 { margin:0; font-size:22px; color:var(--g); }
       .tcb-foh-brand small { display:block; color:var(--mut); font-size:12px; }
       .tcb-foh-top-actions { display:flex; flex-wrap:wrap; gap:8px; }
@@ -1451,7 +1601,6 @@ function tcb_render_foh_portal() {
       dateEl.addEventListener('change', renderOrders);
       statusEl.addEventListener('change', renderOrders);
 
-      // Auto-unlock if a valid session token exists in this browser tab
       var savedToken = sessionStorage.getItem(storageKey);
       if (savedToken) {
         fetchOrders({ token: savedToken }, true);
