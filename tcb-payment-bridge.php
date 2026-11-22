@@ -2,8 +2,8 @@
 /*
 Plugin Name: TCB Custom Checkout Bridge
 Plugin URI: https://github.com/fareed-rifaideen-ecom/tcb-payment-bridge
-Description: Shortcode-based checkout generator with dynamic pricing, CSV exports, email notifications, dashboard management, deadline enforcement, and UI toggles.
-Version: 6.0
+Description: Custom checkout bridge with dynamic pricing, CSV exports, branded admin & customer HTML emails, dashboard management, deadline enforcement, and UI toggles.
+Version: 6.1
 Author: Fareed M Rifaideen
 */
 
@@ -145,20 +145,85 @@ function tcb_handle_delete_order() {
 // ==========================================
 // 4. SETTINGS DASHBOARD & EXPORT
 // ==========================================
+function tcb_get_email_defaults() {
+    return array(
+        'logo_url'         => 'https://thecyclebistro.com/wp-content/uploads/2025/04/CycleBistro_Logo.png.png',
+        'from_name'        => 'The Cycle Bistro',
+        'from_email'       => 'foh@thecyclebistro.com',
+        'reply_to'         => 'foh@thecyclebistro.com',
+        'admin_emails'     => 'fareed@thecyclehub.com, marketing@thecyclehub.com',
+        'admin_subject'    => 'New Order Confirmed - {order_ref} ({pickup_date} at {pickup_time})',
+        'admin_body'       => "<p>A new catering order has been confirmed and paid.</p>\n{order_details_table}\n<p><strong>Customer Notes:</strong><br>{notes}</p>",
+        'customer_subject' => 'Your Order is Confirmed - {item_name} ({order_ref})',
+        'customer_body'    => "<p>Hi {customer_name},</p>\n<p>Thank you for ordering with The Cycle Bistro. Your payment has been received and your reservation is confirmed.</p>\n{order_details_table}\n<p><strong>Your Notes:</strong><br>{notes}</p>\n<p>If you need to adjust your pickup slot or have any questions about allergens, please reply to this email and our Front of House team will assist you.</p>\n<p>Warm regards,<br><strong>The Cycle Bistro Team</strong></p>",
+    );
+}
+
+function tcb_sanitize_checkbox($val) {
+    return ($val === 'yes') ? 'yes' : 'no';
+}
+
 add_action('admin_init', 'tcb_register_settings');
 
 function tcb_register_settings() {
-    register_setting('tcb_settings_group', 'tcb_notification_emails');
-    register_setting('tcb_settings_group', 'tcb_enable_promo_field');
+    register_setting('tcb_settings_group', 'tcb_enable_promo_field', array('sanitize_callback' => 'tcb_sanitize_checkbox'));
+    register_setting('tcb_settings_group', 'tcb_email_logo_url', array('sanitize_callback' => 'esc_url_raw'));
+    register_setting('tcb_settings_group', 'tcb_email_from_name', array('sanitize_callback' => 'sanitize_text_field'));
+    register_setting('tcb_settings_group', 'tcb_email_from_address', array('sanitize_callback' => 'sanitize_email'));
+    register_setting('tcb_settings_group', 'tcb_email_reply_to', array('sanitize_callback' => 'sanitize_email'));
+
+    register_setting('tcb_settings_group', 'tcb_notification_emails', array('sanitize_callback' => 'sanitize_text_field'));
+    register_setting('tcb_settings_group', 'tcb_admin_email_subject', array('sanitize_callback' => 'sanitize_text_field'));
+    register_setting('tcb_settings_group', 'tcb_admin_email_body', array('sanitize_callback' => 'wp_kses_post'));
+
+    register_setting('tcb_settings_group', 'tcb_enable_customer_email', array('sanitize_callback' => 'tcb_sanitize_checkbox'));
+    register_setting('tcb_settings_group', 'tcb_customer_email_subject', array('sanitize_callback' => 'sanitize_text_field'));
+    register_setting('tcb_settings_group', 'tcb_customer_email_body', array('sanitize_callback' => 'wp_kses_post'));
 }
 
 function tcb_render_settings_page() {
-    $promo_enabled = get_option('tcb_enable_promo_field', 'yes');
+    $defaults = tcb_get_email_defaults();
+
+    $promo_enabled    = get_option('tcb_enable_promo_field', 'yes');
+    $logo_url         = get_option('tcb_email_logo_url', $defaults['logo_url']);
+    $from_name        = get_option('tcb_email_from_name', $defaults['from_name']);
+    $from_email       = get_option('tcb_email_from_address', $defaults['from_email']);
+    $reply_to         = get_option('tcb_email_reply_to', $defaults['reply_to']);
+
+    $admin_emails     = get_option('tcb_notification_emails', $defaults['admin_emails']);
+    $admin_subject    = get_option('tcb_admin_email_subject', $defaults['admin_subject']);
+    $admin_body       = get_option('tcb_admin_email_body', $defaults['admin_body']);
+
+    $customer_enabled = get_option('tcb_enable_customer_email', 'yes');
+    $customer_subject = get_option('tcb_customer_email_subject', $defaults['customer_subject']);
+    $customer_body    = get_option('tcb_customer_email_body', $defaults['customer_body']);
     ?>
     <div class="wrap">
-        <h1>Bridge Settings</h1>
+        <h1>Bridge &amp; Email Settings</h1>
+
+        <div style="background:#fff; border-left:4px solid #176b3b; padding:12px 16px; margin:15px 0; box-shadow:0 1px 1px rgba(0,0,0,.04);">
+            <strong>Available Email Placeholders:</strong><br>
+            <code style="display:inline-block; margin:4px 4px 0 0;">{order_ref}</code>
+            <code style="display:inline-block; margin:4px 4px 0 0;">{item_name}</code>
+            <code style="display:inline-block; margin:4px 4px 0 0;">{sets}</code>
+            <code style="display:inline-block; margin:4px 4px 0 0;">{customer_name}</code>
+            <code style="display:inline-block; margin:4px 4px 0 0;">{customer_email}</code>
+            <code style="display:inline-block; margin:4px 4px 0 0;">{customer_phone}</code>
+            <code style="display:inline-block; margin:4px 4px 0 0;">{pickup_date}</code>
+            <code style="display:inline-block; margin:4px 4px 0 0;">{pickup_time}</code>
+            <code style="display:inline-block; margin:4px 4px 0 0;">{notes}</code>
+            <code style="display:inline-block; margin:4px 4px 0 0;">{promo_code}</code>
+            <code style="display:inline-block; margin:4px 4px 0 0;">{discount_amount}</code>
+            <code style="display:inline-block; margin:4px 4px 0 0;">{amount}</code>
+            <code style="display:inline-block; margin:4px 4px 0 0;">{ngenius_ref}</code>
+            <code style="display:inline-block; margin:4px 4px 0 0;">{status}</code>
+            <code style="display:inline-block; margin:4px 4px 0 0;">{order_details_table}</code>
+        </div>
+
         <form method="post" action="options.php">
             <?php settings_fields('tcb_settings_group'); ?>
+
+            <h2 class="title">General &amp; Email Sender Settings</h2>
             <table class="form-table">
                 <tr valign="top">
                     <th scope="row">Enable Promo Code Field</th>
@@ -168,14 +233,103 @@ function tcb_render_settings_page() {
                     </td>
                 </tr>
                 <tr valign="top">
-                    <th scope="row">Order Notification Emails</th>
+                    <th scope="row"><label for="tcb_email_logo_url">Email Header Logo URL</label></th>
                     <td>
-                        <input type="text" name="tcb_notification_emails" value="<?php echo esc_attr(get_option('tcb_notification_emails', 'fareed@thecyclehub.com, marketing@thecyclehub.com')); ?>" class="regular-text" style="width: 100%; max-width: 600px;" />
-                        <p class="description">Enter email addresses separated by commas.</p>
+                        <input type="url" name="tcb_email_logo_url" id="tcb_email_logo_url" value="<?php echo esc_attr($logo_url); ?>" class="regular-text" style="width: 100%; max-width: 600px;" />
+                        <p class="description">Displayed at 180px wide on desktop and 150px wide on mobile inside HTML emails.</p>
+                    </td>
+                </tr>
+                <tr valign="top">
+                    <th scope="row"><label for="tcb_email_from_name">Sender Name</label></th>
+                    <td>
+                        <input type="text" name="tcb_email_from_name" id="tcb_email_from_name" value="<?php echo esc_attr($from_name); ?>" class="regular-text" />
+                    </td>
+                </tr>
+                <tr valign="top">
+                    <th scope="row"><label for="tcb_email_from_address">Sender Email (From)</label></th>
+                    <td>
+                        <input type="email" name="tcb_email_from_address" id="tcb_email_from_address" value="<?php echo esc_attr($from_email); ?>" class="regular-text" />
+                        <p class="description">Default: <code>foh@thecyclebistro.com</code>. If you use an SMTP plugin, make sure "Force From Email" does not override this address.</p>
+                    </td>
+                </tr>
+                <tr valign="top">
+                    <th scope="row"><label for="tcb_email_reply_to">Customer Reply-To Email</label></th>
+                    <td>
+                        <input type="email" name="tcb_email_reply_to" id="tcb_email_reply_to" value="<?php echo esc_attr($reply_to); ?>" class="regular-text" />
+                        <p class="description">Where replies go when a customer responds to their confirmation email.</p>
                     </td>
                 </tr>
             </table>
-            <?php submit_button(); ?>
+
+            <hr />
+            <h2 class="title">Team New Order Notification Email</h2>
+            <table class="form-table">
+                <tr valign="top">
+                    <th scope="row"><label for="tcb_notification_emails">Recipient Emails</label></th>
+                    <td>
+                        <input type="text" name="tcb_notification_emails" id="tcb_notification_emails" value="<?php echo esc_attr($admin_emails); ?>" class="regular-text" style="width: 100%; max-width: 600px;" />
+                        <p class="description">Enter team email addresses separated by commas.</p>
+                    </td>
+                </tr>
+                <tr valign="top">
+                    <th scope="row"><label for="tcb_admin_email_subject">Email Subject</label></th>
+                    <td>
+                        <input type="text" name="tcb_admin_email_subject" id="tcb_admin_email_subject" value="<?php echo esc_attr($admin_subject); ?>" class="regular-text" style="width: 100%; max-width: 600px;" />
+                    </td>
+                </tr>
+                <tr valign="top">
+                    <th scope="row">Email Body</th>
+                    <td>
+                        <div style="max-width: 720px;">
+                            <?php
+                            wp_editor($admin_body, 'tcb_admin_email_body', array(
+                                'textarea_name' => 'tcb_admin_email_body',
+                                'media_buttons' => false,
+                                'textarea_rows' => 8,
+                                'teeny'         => true,
+                            ));
+                            ?>
+                        </div>
+                        <p class="description">Use <code>{order_details_table}</code> to insert the full formatted summary including Pickup Date and Pickup Time, or place individual tags anywhere in the message.</p>
+                    </td>
+                </tr>
+            </table>
+
+            <hr />
+            <h2 class="title">Customer Confirmation Email</h2>
+            <table class="form-table">
+                <tr valign="top">
+                    <th scope="row">Enable Customer Email</th>
+                    <td>
+                        <input type="checkbox" name="tcb_enable_customer_email" id="tcb_enable_customer_email" value="yes" <?php checked($customer_enabled, 'yes'); ?> />
+                        <label for="tcb_enable_customer_email">Automatically send a confirmation email to the customer after payment is confirmed.</label>
+                    </td>
+                </tr>
+                <tr valign="top">
+                    <th scope="row"><label for="tcb_customer_email_subject">Email Subject</label></th>
+                    <td>
+                        <input type="text" name="tcb_customer_email_subject" id="tcb_customer_email_subject" value="<?php echo esc_attr($customer_subject); ?>" class="regular-text" style="width: 100%; max-width: 600px;" />
+                    </td>
+                </tr>
+                <tr valign="top">
+                    <th scope="row">Email Body</th>
+                    <td>
+                        <div style="max-width: 720px;">
+                            <?php
+                            wp_editor($customer_body, 'tcb_customer_email_body', array(
+                                'textarea_name' => 'tcb_customer_email_body',
+                                'media_buttons' => false,
+                                'textarea_rows' => 10,
+                                'teeny'         => true,
+                            ));
+                            ?>
+                        </div>
+                        <p class="description">Sent directly to the customer's email address from your configured Sender Email above.</p>
+                    </td>
+                </tr>
+            </table>
+
+            <?php submit_button('Save All Settings'); ?>
         </form>
     </div>
     <?php
@@ -429,7 +583,7 @@ function tcb_process_turkey_payment() {
 }
 
 // ==========================================
-// 9. VERIFICATION SHORTCODE & EMAIL FIRING
+// 9. VERIFICATION SHORTCODE & EMAIL SYSTEM
 // ==========================================
 add_shortcode('tcb_verify_payment', 'tcb_render_verification_status');
 
@@ -485,42 +639,222 @@ function tcb_render_verification_status() {
     return '<p>Unable to verify payment status. Please contact the restaurant.</p>';
 }
 
+// Parse combined "YYYY-MM-DD at HH:MM" into formatted Pickup Date & Pickup Time
+function tcb_parse_pickup_schedule($preferred_date) {
+    $raw = trim((string) $preferred_date);
+    $parts = explode(' at ', $raw);
+    $raw_date = isset($parts[0]) ? trim($parts[0]) : '';
+    $raw_time = isset($parts[1]) ? trim($parts[1]) : '';
+
+    $formatted_date = 'Not specified';
+    if (!empty($raw_date)) {
+        $ts = strtotime($raw_date);
+        $formatted_date = ($ts !== false) ? date('F j, Y', $ts) : $raw_date;
+    }
+
+    $formatted_time = 'Not specified';
+    if (!empty($raw_time)) {
+        $ts_time = strtotime($raw_time);
+        $formatted_time = ($ts_time !== false) ? date('g:i A', $ts_time) : $raw_time;
+    }
+
+    return array(
+        'date' => $formatted_date,
+        'time' => $formatted_time,
+    );
+}
+
+// Build responsive summary table for HTML emails
+function tcb_build_order_details_table($order_data, $is_admin = false) {
+    $schedule = tcb_parse_pickup_schedule($order_data['preferred_date']);
+    $discount = floatval($order_data['discount_amount']);
+    $amount   = floatval($order_data['amount']);
+
+    $rows = array(
+        'Order Reference' => esc_html($order_data['order_ref']),
+        'Item'            => esc_html($order_data['item_name']),
+        'Quantity (Sets)' => esc_html($order_data['sets']),
+        'Pickup Date'     => '<strong>' . esc_html($schedule['date']) . '</strong>',
+        'Pickup Time'     => '<strong>' . esc_html($schedule['time']) . '</strong>',
+        'Customer Name'   => esc_html($order_data['customer_name']),
+        'Phone / WhatsApp'=> esc_html($order_data['customer_phone']),
+        'Email Address'   => esc_html($order_data['customer_email']),
+    );
+
+    if (!empty($order_data['promo_code'])) {
+        $rows['Promo Code'] = esc_html($order_data['promo_code']);
+    }
+    if ($discount > 0) {
+        $rows['Discount'] = '- AED ' . number_format($discount, 2);
+    }
+
+    $rows['Total Paid'] = '<strong style="color:#176b3b; font-size:16px;">AED ' . number_format($amount, 2) . '</strong>';
+
+    if ($is_admin) {
+        $rows['Payment Status'] = esc_html($order_data['status']);
+        $rows['Gateway Ref']    = esc_html($order_data['ngenius_ref'] ?: 'N/A (100% Free VIP)');
+    }
+
+    $html  = '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%; border-collapse:collapse; margin:20px 0; border:1px solid #d9e8cb; border-radius:10px; overflow:hidden;">';
+    $html .= '<tr><td colspan="2" style="background-color:#edf7df; color:#176b3b; font-size:13px; font-weight:700; text-transform:uppercase; letter-spacing:0.06em; padding:12px 16px; border-bottom:1px solid #d9e8cb;">Order &amp; Pickup Details</td></tr>';
+
+    foreach ($rows as $label => $value) {
+        $html .= '<tr>';
+        $html .= '<td style="padding:10px 16px; border-bottom:1px solid #eef2ec; color:#5d655d; font-size:14px; width:40%; vertical-align:top;">' . esc_html($label) . '</td>';
+        $html .= '<td style="padding:10px 16px; border-bottom:1px solid #eef2ec; color:#272329; font-size:14px; width:60%; vertical-align:top;">' . $value . '</td>';
+        $html .= '</tr>';
+    }
+
+    $html .= '</table>';
+    return $html;
+}
+
+// Replace merge tags safely for Subject (plain text) or Body (HTML)
+function tcb_replace_email_placeholders($template, $order_data, $for_html = true, $is_admin = false) {
+    $schedule = tcb_parse_pickup_schedule($order_data['preferred_date']);
+    $notes_raw = !empty($order_data['notes']) ? $order_data['notes'] : 'None provided';
+    $promo_raw = !empty($order_data['promo_code']) ? $order_data['promo_code'] : 'None';
+    $ref_raw   = !empty($order_data['ngenius_ref']) ? $order_data['ngenius_ref'] : 'N/A (100% Free VIP)';
+
+    $replacements = array(
+        '{order_ref}'       => $for_html ? esc_html($order_data['order_ref']) : $order_data['order_ref'],
+        '{item_name}'       => $for_html ? esc_html($order_data['item_name']) : $order_data['item_name'],
+        '{sets}'            => $for_html ? esc_html($order_data['sets']) : $order_data['sets'],
+        '{customer_name}'   => $for_html ? esc_html($order_data['customer_name']) : $order_data['customer_name'],
+        '{customer_email}'  => $for_html ? esc_html($order_data['customer_email']) : $order_data['customer_email'],
+        '{customer_phone}'  => $for_html ? esc_html($order_data['customer_phone']) : $order_data['customer_phone'],
+        '{pickup_date}'     => $for_html ? esc_html($schedule['date']) : $schedule['date'],
+        '{pickup_time}'     => $for_html ? esc_html($schedule['time']) : $schedule['time'],
+        '{notes}'           => $for_html ? nl2br(esc_html($notes_raw)) : $notes_raw,
+        '{promo_code}'      => $for_html ? esc_html($promo_raw) : $promo_raw,
+        '{discount_amount}' => 'AED ' . number_format(floatval($order_data['discount_amount']), 2),
+        '{amount}'          => 'AED ' . number_format(floatval($order_data['amount']), 2),
+        '{ngenius_ref}'     => $for_html ? esc_html($ref_raw) : $ref_raw,
+        '{status}'          => $for_html ? esc_html($order_data['status']) : $order_data['status'],
+    );
+
+    if ($for_html) {
+        $replacements['{order_details_table}'] = tcb_build_order_details_table($order_data, $is_admin);
+    }
+
+    return strtr($template, $replacements);
+}
+
+// Wrap editable HTML body in a branded, mobile-optimized email container
+function tcb_wrap_html_email($title, $inner_html) {
+    $defaults = tcb_get_email_defaults();
+    $logo_url = get_option('tcb_email_logo_url', $defaults['logo_url']);
+
+    $logo_markup = '';
+    if (!empty($logo_url)) {
+        $logo_markup = '<img src="' . esc_url($logo_url) . '" alt="The Cycle Bistro" width="180" class="tcb-logo" style="display:block; margin:0 auto; width:180px; max-width:100%; height:auto; border:0; outline:none; text-decoration:none;">';
+    }
+
+    return '<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>' . esc_html($title) . '</title>
+<style>
+  @media only screen and (max-width: 600px) {
+    .tcb-email-container { width: 100% !important; border-radius: 0 !important; }
+    .tcb-email-pad { padding: 22px 18px !important; }
+    .tcb-logo { width: 150px !important; }
+  }
+</style>
+</head>
+<body style="margin:0; padding:0; background-color:#f3f7ef; font-family:Inter, -apple-system, BlinkMacSystemFont, \'Segoe UI\', Roboto, Helvetica, Arial, sans-serif; color:#272329; -webkit-text-size-adjust:100%;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#f3f7ef; width:100%; padding:24px 12px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" class="tcb-email-container" style="width:600px; max-width:100%; background-color:#ffffff; border-radius:16px; overflow:hidden; border:1px solid #dce8d2;">
+          <!-- Branded Header with Optimized Logo -->
+          <tr>
+            <td align="center" style="background-color:#ffffff; padding:26px 24px 20px; border-bottom:4px solid #176b3b;">
+              ' . $logo_markup . '
+            </td>
+          </tr>
+          <!-- Main Content -->
+          <tr>
+            <td class="tcb-email-pad" style="padding:30px 32px; font-size:15px; line-height:1.6; color:#272329;">
+              <h2 style="margin:0 0 18px; font-size:22px; line-height:1.25; color:#176b3b;">' . esc_html($title) . '</h2>
+              ' . $inner_html . '
+            </td>
+          </tr>
+          <!-- Footer -->
+          <tr>
+            <td align="center" style="background-color:#f8fbf5; padding:18px 24px; border-top:1px solid #e6eee0; font-size:12px; color:#5d655d;">
+              The Cycle Bistro &middot; Dubai, United Arab Emirates<br>
+              <a href="https://thecyclebistro.com/" style="color:#176b3b; text-decoration:none; font-weight:600;">thecyclebistro.com</a>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>';
+}
+
+// Sanitize header values to prevent header injection
+function tcb_clean_header_value($str) {
+    return trim(str_replace(array("\r", "\n"), '', (string) $str));
+}
+
+// Master Email Dispatcher (Sends Team Notification + Customer Confirmation)
 function tcb_send_new_order_email($order_data) {
-    $emails_option = get_option('tcb_notification_emails', 'fareed@thecyclehub.com, marketing@thecyclehub.com');
-    $to = array_map('trim', explode(',', $emails_option));
-    $subject = 'New Order Confirmed - ' . $order_data['order_ref'];
-    
-    $message = "A new order has been successfully paid via the checkout bridge.\n\n";
-    
-    $message .= "=================================\n";
-    $message .= "ORDER SUMMARY\n";
-    $message .= "=================================\n";
-    $message .= "Order Reference: " . $order_data['order_ref'] . "\n";
-    $message .= "Item Ordered: " . $order_data['item_name'] . "\n";
-    $message .= "Quantity (Sets): " . $order_data['sets'] . "\n";
-    $message .= "Status: " . $order_data['status'] . "\n\n";
-    
-    $message .= "=================================\n";
-    $message .= "CUSTOMER DETAILS\n";
-    $message .= "=================================\n";
-    $message .= "Customer Name: " . $order_data['customer_name'] . "\n";
-    $message .= "Email Address: " . $order_data['customer_email'] . "\n";
-    $message .= "Phone Number: " . $order_data['customer_phone'] . "\n\n";
-    
-    $message .= "=================================\n";
-    $message .= "FULFILLMENT DETAILS\n";
-    $message .= "=================================\n";
-    $message .= "Pickup Date & Time: " . $order_data['preferred_date'] . "\n";
-    $message .= "Additional Notes: " . ($order_data['notes'] ?: 'None provided') . "\n\n";
-    
-    $message .= "=================================\n";
-    $message .= "PAYMENT DETAILS\n";
-    $message .= "=================================\n";
-    $message .= "Promo Code Applied: " . ($order_data['promo_code'] ?: 'None') . "\n";
-    $message .= "Discount Amount: AED " . $order_data['discount_amount'] . "\n";
-    $message .= "Final Amount Paid: AED " . $order_data['amount'] . "\n";
-    $message .= "N-Genius Gateway Ref: " . ($order_data['ngenius_ref'] ?: 'N/A (100% Free VIP)') . "\n";
-    
-    $headers = array('Content-Type: text/plain; charset=UTF-8');
-    wp_mail($to, $subject, $message, $headers);
+    $defaults   = tcb_get_email_defaults();
+    $from_name  = tcb_clean_header_value(get_option('tcb_email_from_name', $defaults['from_name']));
+    $from_email = sanitize_email(get_option('tcb_email_from_address', $defaults['from_email']));
+    $reply_to   = sanitize_email(get_option('tcb_email_reply_to', $defaults['reply_to']));
+
+    if (empty($from_email)) { $from_email = 'foh@thecyclebistro.com'; }
+    if (empty($reply_to))   { $reply_to   = $from_email; }
+
+    // 1. Send Admin / Team Notification Email
+    $emails_option = get_option('tcb_notification_emails', $defaults['admin_emails']);
+    $admin_to = array_filter(array_map('sanitize_email', array_map('trim', explode(',', $emails_option))));
+
+    if (!empty($admin_to)) {
+        $admin_subject_tpl = get_option('tcb_admin_email_subject', $defaults['admin_subject']);
+        $admin_body_tpl    = get_option('tcb_admin_email_body', $defaults['admin_body']);
+
+        $admin_subject = tcb_replace_email_placeholders($admin_subject_tpl, $order_data, false, true);
+        $admin_body    = wpautop(tcb_replace_email_placeholders($admin_body_tpl, $order_data, true, true));
+        $admin_html    = tcb_wrap_html_email('New Order Confirmed', $admin_body);
+
+        $admin_headers = array(
+            'Content-Type: text/html; charset=UTF-8',
+            'From: ' . $from_name . ' <' . $from_email . '>',
+        );
+
+        if (!empty($order_data['customer_email']) && is_email($order_data['customer_email'])) {
+            $cust_name_clean = tcb_clean_header_value($order_data['customer_name']);
+            $admin_headers[] = 'Reply-To: ' . $cust_name_clean . ' <' . sanitize_email($order_data['customer_email']) . '>';
+        }
+
+        wp_mail($admin_to, $admin_subject, $admin_html, $admin_headers);
+    }
+
+    // 2. Send Customer Confirmation Email
+    $customer_email_enabled = get_option('tcb_enable_customer_email', 'yes');
+    $customer_email = isset($order_data['customer_email']) ? sanitize_email($order_data['customer_email']) : '';
+
+    if ($customer_email_enabled === 'yes' && !empty($customer_email) && is_email($customer_email)) {
+        $cust_subject_tpl = get_option('tcb_customer_email_subject', $defaults['customer_subject']);
+        $cust_body_tpl    = get_option('tcb_customer_email_body', $defaults['customer_body']);
+
+        $cust_subject = tcb_replace_email_placeholders($cust_subject_tpl, $order_data, false, false);
+        $cust_body    = wpautop(tcb_replace_email_placeholders($cust_body_tpl, $order_data, true, false));
+        $cust_html    = tcb_wrap_html_email('Order Confirmation', $cust_body);
+
+        $cust_headers = array(
+            'Content-Type: text/html; charset=UTF-8',
+            'From: ' . $from_name . ' <' . $from_email . '>',
+            'Reply-To: ' . $from_name . ' <' . $reply_to . '>',
+        );
+
+        wp_mail($customer_email, $cust_subject, $cust_html, $cust_headers);
+    }
 }
