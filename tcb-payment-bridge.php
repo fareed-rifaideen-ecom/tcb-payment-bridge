@@ -2,8 +2,8 @@
 /*
 Plugin Name: TCB Custom Checkout Bridge
 Plugin URI: https://github.com/fareed-rifaideen-ecom/tcb-payment-bridge
-Description: Custom checkout bridge with dynamic pricing, CSV exports, Trash/Restore, manual counter entry, interactive order detail cards, clickable summary tiles, branded HTML emails, mobile-optimized PIN-protected FOH portal, and deadline enforcement.
-Version: 6.5
+Description: Custom checkout bridge with dynamic pricing, CSV exports, Trash/Restore, manual counter entry, interactive order detail cards, resolved-pending filtering, clickable summary tiles, branded HTML emails, mobile-optimized PIN-protected FOH portal, and deadline enforcement.
+Version: 6.6
 Author: Fareed M Rifaideen
 */
 
@@ -54,6 +54,72 @@ function tcb_create_local_transaction_table() {
 }
 
 // ==========================================
+// 1B. PENDING DEDUPLICATION HELPERS
+// ==========================================
+function tcb_normalize_phone_key($phone) {
+    $digits = preg_replace('/\D+/', '', (string) $phone);
+    $len = strlen($digits);
+    if ($len >= 9) {
+        return substr($digits, -9); // Matches +971 50..., 00971 50..., and 050...
+    }
+    return ($len >= 7) ? $digits : '';
+}
+
+function tcb_get_confirmed_contact_sets() {
+    global $wpdb;
+    $table_name = $wpdb->prefix . 'tcb_transactions';
+    $confirmed_rows = $wpdb->get_results(
+        "SELECT customer_email, customer_phone FROM $table_name WHERE is_trashed = 0 AND (status LIKE 'Paid%' OR status LIKE 'Confirmed%')",
+        ARRAY_A
+    );
+
+    $emails = array();
+    $phones = array();
+
+    if (!empty($confirmed_rows)) {
+        foreach ($confirmed_rows as $r) {
+            $em = strtolower(trim((string) $r['customer_email']));
+            $ph = tcb_normalize_phone_key($r['customer_phone']);
+            if ($em !== '') { $emails[$em] = true; }
+            if ($ph !== '') { $phones[$ph] = true; }
+        }
+    }
+
+    return array(
+        'emails' => $emails,
+        'phones' => $phones,
+    );
+}
+
+function tcb_classify_order_status($status, $email, $phone, $confirmed_lookup) {
+    $is_paid        = (stripos((string) $status, 'Paid') !== false);
+    $is_confirmed   = ($is_paid || stripos((string) $status, 'Confirmed') !== false);
+    $is_raw_pending = (!$is_confirmed && stripos((string) $status, 'Pending') !== false);
+
+    $has_confirmed_order = false;
+    if ($is_raw_pending) {
+        $em = strtolower(trim((string) $email));
+        $ph = tcb_normalize_phone_key($phone);
+        if (($em !== '' && isset($confirmed_lookup['emails'][$em])) || ($ph !== '' && isset($confirmed_lookup['phones'][$ph]))) {
+            $has_confirmed_order = true;
+        }
+    }
+
+    $is_resolved_pending   = ($is_raw_pending && $has_confirmed_order);
+    $is_unresolved_pending = ($is_raw_pending && !$has_confirmed_order);
+    $is_failed             = (!$is_confirmed && !$is_raw_pending);
+
+    return array(
+        'is_paid'               => $is_paid,
+        'is_confirmed'          => $is_confirmed,
+        'is_raw_pending'        => $is_raw_pending,
+        'is_pending'            => $is_unresolved_pending,
+        'is_resolved_pending'   => $is_resolved_pending,
+        'is_failed'             => $is_failed,
+    );
+}
+
+// ==========================================
 // 2. ADMIN MENUS, ASSETS & ORDER DASHBOARD
 // ==========================================
 add_action('admin_menu', 'tcb_register_admin_menus');
@@ -93,17 +159,29 @@ function tcb_render_order_dashboard() {
     $active_count = (int) $wpdb->get_var("SELECT COUNT(*) FROM $table_name WHERE is_trashed = 0");
     $trash_count  = (int) $wpdb->get_var("SELECT COUNT(*) FROM $table_name WHERE is_trashed = 1");
 
-    $confirmed_stats = $wpdb->get_row("SELECT COUNT(*) AS cnt, COALESCE(SUM(sets), 0) AS total_sets FROM $table_name WHERE is_trashed = 0 AND (status LIKE 'Paid%' OR status LIKE 'Confirmed%')");
+    $confirmed_stats        = $wpdb->get_row("SELECT COUNT(*) AS cnt, COALESCE(SUM(sets), 0) AS total_sets FROM $table_name WHERE is_trashed = 0 AND (status LIKE 'Paid%' OR status LIKE 'Confirmed%')");
     $confirmed_orders_count = $confirmed_stats ? (int) $confirmed_stats->cnt : 0;
     $confirmed_sets_count   = $confirmed_stats ? (int) $confirmed_stats->total_sets : 0;
-    $pending_orders_count   = (int) $wpdb->get_var("SELECT COUNT(*) FROM $table_name WHERE is_trashed = 0 AND status LIKE 'Pending%'");
+
+    $confirmed_lookup = tcb_get_confirmed_contact_sets();
+
+    // Compute true unresolved pending rows (excluding guests who already have a Paid/Confirmed order)
+    $raw_pending_rows = $wpdb->get_results("SELECT * FROM $table_name WHERE is_trashed = 0 AND status LIKE 'Pending%' ORDER BY order_date DESC");
+    $unresolved_pending_rows = array();
+    foreach ($raw_pending_rows as $p_row) {
+        $cls = tcb_classify_order_status($p_row->status, $p_row->customer_email, $p_row->customer_phone, $confirmed_lookup);
+        if ($cls['is_pending']) {
+            $unresolved_pending_rows[] = $p_row;
+        }
+    }
+    $pending_orders_count = count($unresolved_pending_rows);
 
     if ($view === 'trash') {
         $results = $wpdb->get_results("SELECT * FROM $table_name WHERE is_trashed = 1 ORDER BY order_date DESC LIMIT 250");
     } elseif ($status_filter === 'confirmed') {
         $results = $wpdb->get_results("SELECT * FROM $table_name WHERE is_trashed = 0 AND (status LIKE 'Paid%' OR status LIKE 'Confirmed%') ORDER BY order_date DESC LIMIT 250");
     } elseif ($status_filter === 'pending') {
-        $results = $wpdb->get_results("SELECT * FROM $table_name WHERE is_trashed = 0 AND status LIKE 'Pending%' ORDER BY order_date DESC LIMIT 250");
+        $results = array_slice($unresolved_pending_rows, 0, 250);
     } else {
         $results = $wpdb->get_results("SELECT * FROM $table_name WHERE is_trashed = 0 ORDER BY order_date DESC LIMIT 250");
     }
@@ -116,38 +194,45 @@ function tcb_render_order_dashboard() {
     $admin_orders_map = array();
     foreach ($results as $row) {
         $schedule = tcb_parse_pickup_schedule($row->preferred_date);
+        $cls      = tcb_classify_order_status($row->status, $row->customer_email, $row->customer_phone, $confirmed_lookup);
+        $display_status = $cls['is_resolved_pending'] ? 'Pending (Completed Later)' : $row->status;
+
         $admin_orders_map[(int) $row->id] = array(
-            'id'              => (int) $row->id,
-            'order_ref'       => $row->order_ref,
-            'order_source'    => !empty($row->order_source) ? $row->order_source : 'Online',
-            'item_name'       => $row->item_name,
-            'customer_name'   => $row->customer_name,
-            'customer_email'  => $row->customer_email,
-            'customer_phone'  => $row->customer_phone,
-            'pickup_date'     => $schedule['date'],
-            'pickup_time'     => $schedule['time'],
-            'sets'            => (int) $row->sets,
-            'promo_code'      => $row->promo_code,
-            'discount_amount' => number_format((float) $row->discount_amount, 2),
-            'discount_raw'    => (float) $row->discount_amount,
-            'amount'          => number_format((float) $row->amount, 2),
-            'ngenius_ref'     => $row->ngenius_ref,
-            'status'          => $row->status,
-            'notes'           => (string) $row->notes,
-            'order_date'      => date('M j, Y · g:i A', strtotime($row->order_date)),
+            'id'                  => (int) $row->id,
+            'order_ref'           => $row->order_ref,
+            'order_source'        => !empty($row->order_source) ? $row->order_source : 'Online',
+            'item_name'           => $row->item_name,
+            'customer_name'       => $row->customer_name,
+            'customer_email'      => $row->customer_email,
+            'customer_phone'      => $row->customer_phone,
+            'pickup_date'         => $schedule['date'],
+            'pickup_time'         => $schedule['time'],
+            'sets'                => (int) $row->sets,
+            'promo_code'          => $row->promo_code,
+            'discount_amount'     => number_format((float) $row->discount_amount, 2),
+            'discount_raw'        => (float) $row->discount_amount,
+            'amount'              => number_format((float) $row->amount, 2),
+            'ngenius_ref'         => $row->ngenius_ref,
+            'status'              => $display_status,
+            'is_resolved_pending' => $cls['is_resolved_pending'],
+            'notes'               => (string) $row->notes,
+            'order_date'          => date('M j, Y · g:i A', strtotime($row->order_date)),
         );
     }
     ?>
     <style>
       .tcb-adm-tiles { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:14px; margin:16px 0 14px; max-width:980px; }
-      .tcb-adm-tile { display:block; text-decoration:none; border-radius:12px; padding:16px 18px; border:2px solid transparent; transition:transform .15s ease, box-shadow .15s ease, border-color .15s ease; }
-      .tcb-adm-tile:hover { transform:translateY(-2px); box-shadow:0 8px 20px rgba(0,0,0,.06); }
-      .tcb-adm-tile--green { background:#edf7df; border-color:rgba(23,107,59,.2); }
+      .tcb-adm-tile { display:block; text-decoration:none; border-radius:12px; padding:16px 18px; border:2px solid transparent; transition:transform .15s ease, box-shadow .15s ease, border-color .15s ease, background-color .15s ease; }
+      .tcb-adm-tile:hover { transform:translateY(-2px); }
+      .tcb-adm-tile:focus { outline:none; }
+      .tcb-adm-tile--green { background:#edf7df; border-color:#cbe3b8; }
+      .tcb-adm-tile--green:hover { background:#e1f2cc; border-color:#176b3b; }
       .tcb-adm-tile--green .tcb-adm-tile__label { color:#176b3b; }
-      .tcb-adm-tile--amber { background:#fffbeb; border-color:rgba(180,83,9,.22); }
+      .tcb-adm-tile--amber { background:#fffbeb; border-color:#f3d285; }
+      .tcb-adm-tile--amber:hover { background:#fef3c7; border-color:#b45309; }
       .tcb-adm-tile--amber .tcb-adm-tile__label { color:#b45309; }
-      .tcb-adm-tile.is-active { box-shadow:0 0 0 2px #176b3b inset; border-color:#176b3b; }
-      .tcb-adm-tile--amber.is-active { box-shadow:0 0 0 2px #b45309 inset; border-color:#b45309; }
+      .tcb-adm-tile--green.is-active { background:#e6f5d5; border-color:#176b3b; box-shadow:0 0 0 3px rgba(23,107,59,.15); }
+      .tcb-adm-tile--amber.is-active { background:#fef3c7; border-color:#b45309; box-shadow:0 0 0 3px rgba(180,83,9,.16); }
       .tcb-adm-tile__label { display:block; font-size:11px; font-weight:800; text-transform:uppercase; letter-spacing:.07em; }
       .tcb-adm-tile__val { display:block; font-size:28px; font-weight:800; color:#1d2327; margin-top:4px; line-height:1.1; }
       .tcb-adm-tile__hint { display:block; font-size:11px; color:#50575e; margin-top:4px; }
@@ -166,6 +251,7 @@ function tcb_render_order_dashboard() {
       .tcb-card-pill--paid { background:#e6f6ea; color:#176b3b; }
       .tcb-card-pill--confirmed { background:#e0f2fe; color:#0369a1; }
       .tcb-card-pill--pending { background:#fef3c7; color:#92400e; }
+      .tcb-card-pill--muted { background:#f1f5f9; color:#475569; }
       .tcb-card-pill--failed { background:#fee2e2; color:#991b1b; }
       .tcb-card-pill--src { background:#f1f5f9; color:#334155; }
       .tcb-card-spot { display:grid; grid-template-columns:1fr 1fr .75fr; gap:10px; background:#edf7df; border:1px solid #c6e4a8; border-radius:12px; padding:14px 16px; margin-bottom:18px; }
@@ -225,7 +311,7 @@ function tcb_render_order_dashboard() {
             <a href="<?php echo esc_url($confirmed_url); ?>" class="tcb-adm-tile tcb-adm-tile--green <?php echo ($view === 'all' && $status_filter === 'confirmed') ? 'is-active' : ''; ?>">
                 <span class="tcb-adm-tile__label">Confirmed Orders</span>
                 <strong class="tcb-adm-tile__val"><?php echo esc_html($confirmed_orders_count); ?></strong>
-                <span class="tcb-adm-tile__hint"><?php echo ($view === 'all' && $status_filter === 'confirmed') ? 'Filtered · Click to show all' : 'Paid & Pay-on-Pickup · Click to filter'; ?></span>
+                <span class="tcb-adm-tile__hint"><?php echo ($view === 'all' && $status_filter === 'confirmed') ? 'Filtered · Click to show all' : 'Paid & Pay on Pickup · Click to filter'; ?></span>
             </a>
             <a href="<?php echo esc_url($confirmed_url); ?>" class="tcb-adm-tile tcb-adm-tile--green <?php echo ($view === 'all' && $status_filter === 'confirmed') ? 'is-active' : ''; ?>">
                 <span class="tcb-adm-tile__label">Confirmed Total Sets</span>
@@ -235,7 +321,7 @@ function tcb_render_order_dashboard() {
             <a href="<?php echo esc_url($pending_url); ?>" class="tcb-adm-tile tcb-adm-tile--amber <?php echo ($view === 'all' && $status_filter === 'pending') ? 'is-active' : ''; ?>">
                 <span class="tcb-adm-tile__label">Pending Orders</span>
                 <strong class="tcb-adm-tile__val"><?php echo esc_html($pending_orders_count); ?></strong>
-                <span class="tcb-adm-tile__hint"><?php echo ($view === 'all' && $status_filter === 'pending') ? 'Filtered · Click to show all' : 'Unpaid online checkouts · Click to filter'; ?></span>
+                <span class="tcb-adm-tile__hint"><?php echo ($view === 'all' && $status_filter === 'pending') ? 'Filtered · Click to show all' : 'No confirmed order yet · Click to filter'; ?></span>
             </a>
         </div>
 
@@ -352,7 +438,7 @@ function tcb_render_order_dashboard() {
                     <th style="width: 48px;">Qty</th>
                     <th style="width: 85px;">Promo</th>
                     <th style="width: 95px;">Total Paid</th>
-                    <th style="width: 135px;">Status</th>
+                    <th style="width: 145px;">Status</th>
                 </tr>
             </thead>
             <tbody>
@@ -360,11 +446,14 @@ function tcb_render_order_dashboard() {
                     <tr><td colspan="10"><?php echo ($view === 'trash') ? 'Trash is empty.' : 'No matching orders found.'; ?></td></tr>
                 <?php else : ?>
                     <?php foreach ($results as $row) : 
-                        if (stripos($row->status, 'Paid') !== false) {
+                        $cls = tcb_classify_order_status($row->status, $row->customer_email, $row->customer_phone, $confirmed_lookup);
+                        if ($cls['is_paid']) {
                             $status_color = 'color: #176b3b; font-weight: bold;';
-                        } elseif (stripos($row->status, 'Confirmed') !== false) {
+                        } elseif ($cls['is_confirmed']) {
                             $status_color = 'color: #0369a1; font-weight: bold;';
-                        } elseif (stripos($row->status, 'Pending') !== false) {
+                        } elseif ($cls['is_resolved_pending']) {
+                            $status_color = 'color: #64748b;';
+                        } elseif ($cls['is_pending']) {
                             $status_color = 'color: #b45309; font-weight: 600;';
                         } else {
                             $status_color = 'color: #dc2626;';
@@ -422,7 +511,12 @@ function tcb_render_order_dashboard() {
                                 <?php else: ?>-<?php endif; ?>
                             </td>
                             <td><strong>AED <?php echo esc_html(number_format((float)$row->amount, 2)); ?></strong></td>
-                            <td style="<?php echo $status_color; ?>"><?php echo esc_html($row->status); ?></td>
+                            <td style="<?php echo $status_color; ?>">
+                                <?php echo esc_html($row->status); ?>
+                                <?php if ($cls['is_resolved_pending']) : ?>
+                                    <br><small style="color:#64748b; font-weight:600;">(Completed Later)</small>
+                                <?php endif; ?>
+                            </td>
                         </tr>
                     <?php endforeach; ?>
                 <?php endif; ?>
@@ -535,8 +629,9 @@ function tcb_render_order_dashboard() {
         var dCopyMsg = document.getElementById('tcb-adm-copy-msg');
         var currentOrder = null;
 
-        function statusPillClass(st) {
-            var s = String(st || '').toLowerCase();
+        function statusPillClass(o) {
+            if (o.is_resolved_pending) return 'tcb-card-pill--muted';
+            var s = String(o.status || '').toLowerCase();
             if (s.indexOf('paid') !== -1) return 'tcb-card-pill--paid';
             if (s.indexOf('confirmed') !== -1) return 'tcb-card-pill--confirmed';
             if (s.indexOf('pending') !== -1) return 'tcb-card-pill--pending';
@@ -551,7 +646,7 @@ function tcb_render_order_dashboard() {
 
             dTitle.textContent = o.order_ref;
             dBadges.innerHTML =
-                '<span class="tcb-card-pill ' + statusPillClass(o.status) + '">' + esc(o.status) + '</span>' +
+                '<span class="tcb-card-pill ' + statusPillClass(o) + '">' + esc(o.status) + '</span>' +
                 '<span class="tcb-card-pill tcb-card-pill--src">' + esc(o.order_source) + '</span>' +
                 '<span style="font-size:12px; color:#64748b;">Placed: ' + esc(o.order_date) + '</span>';
 
@@ -1912,41 +2007,41 @@ function tcb_ajax_foh_fetch_orders() {
     $valid_tok = tcb_foh_verify_request_auth();
 
     global $wpdb;
-    $table_name = $wpdb->prefix . 'tcb_transactions';
-    $rows = $wpdb->get_results("SELECT * FROM $table_name WHERE is_trashed = 0 ORDER BY order_date DESC LIMIT 300", ARRAY_A);
+    $table_name       = $wpdb->prefix . 'tcb_transactions';
+    $confirmed_lookup = tcb_get_confirmed_contact_sets();
+    $rows             = $wpdb->get_results("SELECT * FROM $table_name WHERE is_trashed = 0 ORDER BY order_date DESC LIMIT 300", ARRAY_A);
 
     $orders = array();
     foreach ($rows as $row) {
-        $schedule     = tcb_parse_pickup_schedule($row['preferred_date']);
-        $is_paid      = (stripos($row['status'], 'Paid') !== false);
-        $is_confirmed = ($is_paid || stripos($row['status'], 'Confirmed') !== false);
-        $is_pending   = (stripos($row['status'], 'Pending') !== false);
-        $is_failed    = (!$is_confirmed && !$is_pending);
+        $schedule       = tcb_parse_pickup_schedule($row['preferred_date']);
+        $cls            = tcb_classify_order_status($row['status'], $row['customer_email'], $row['customer_phone'], $confirmed_lookup);
+        $display_status = $cls['is_resolved_pending'] ? 'Pending (Completed Later)' : $row['status'];
 
         $orders[] = array(
-            'id'              => (int) $row['id'],
-            'order_ref'       => $row['order_ref'],
-            'order_source'    => !empty($row['order_source']) ? $row['order_source'] : 'Online',
-            'item_name'       => $row['item_name'],
-            'customer_name'   => $row['customer_name'],
-            'customer_email'  => $row['customer_email'],
-            'customer_phone'  => $row['customer_phone'],
-            'pickup_raw'      => $schedule['raw_date'],
-            'pickup_date'     => $schedule['date'],
-            'pickup_time'     => $schedule['time'],
-            'sets'            => (int) $row['sets'],
-            'promo_code'      => $row['promo_code'],
-            'discount_amount' => number_format((float) $row['discount_amount'], 2),
-            'discount_raw'    => (float) $row['discount_amount'],
-            'amount'          => number_format((float) $row['amount'], 2),
-            'ngenius_ref'     => $row['ngenius_ref'],
-            'status'          => $row['status'],
-            'is_paid'         => $is_paid,
-            'is_confirmed'    => $is_confirmed,
-            'is_pending'      => $is_pending,
-            'is_failed'       => $is_failed,
-            'notes'           => (string) $row['notes'],
-            'order_date'      => date('M j, Y · g:i A', strtotime($row['order_date'])),
+            'id'                  => (int) $row['id'],
+            'order_ref'           => $row['order_ref'],
+            'order_source'        => !empty($row['order_source']) ? $row['order_source'] : 'Online',
+            'item_name'           => $row['item_name'],
+            'customer_name'       => $row['customer_name'],
+            'customer_email'      => $row['customer_email'],
+            'customer_phone'      => $row['customer_phone'],
+            'pickup_raw'          => $schedule['raw_date'],
+            'pickup_date'         => $schedule['date'],
+            'pickup_time'         => $schedule['time'],
+            'sets'                => (int) $row['sets'],
+            'promo_code'          => $row['promo_code'],
+            'discount_amount'     => number_format((float) $row['discount_amount'], 2),
+            'discount_raw'        => (float) $row['discount_amount'],
+            'amount'              => number_format((float) $row['amount'], 2),
+            'ngenius_ref'         => $row['ngenius_ref'],
+            'status'              => $display_status,
+            'is_paid'             => $cls['is_paid'],
+            'is_confirmed'        => $cls['is_confirmed'],
+            'is_pending'          => $cls['is_pending'],
+            'is_resolved_pending' => $cls['is_resolved_pending'],
+            'is_failed'           => $cls['is_failed'],
+            'notes'               => (string) $row['notes'],
+            'order_date'          => date('M j, Y · g:i A', strtotime($row['order_date'])),
         );
     }
 
@@ -1999,13 +2094,38 @@ function tcb_render_foh_portal() {
       .tcb-foh-lock p { margin:0 0 22px; color:var(--mut); font-size:14px; }
       .tcb-foh-pin-input { width:100%; padding:14px 16px; border:2px solid var(--line); border-radius:12px; font-size:20px; font-weight:700; text-align:center; letter-spacing:.25em; margin-bottom:14px; }
       .tcb-foh-pin-input:focus { border-color:var(--g); outline:none; }
-      .tcb-foh-btn { display:inline-flex; align-items:center; justify-content:center; min-height:42px; padding:10px 18px; border-radius:999px; border:1px solid transparent; font-size:14px; font-weight:700; cursor:pointer; transition:.18s ease; text-decoration:none; }
-      .tcb-foh-btn--primary { background:var(--g); color:#fff; width:100%; }
-      .tcb-foh-btn--primary:hover { background:var(--g2); }
-      .tcb-foh-btn--accent { background:var(--g); color:#fff; padding:9px 16px; font-size:13px; }
-      .tcb-foh-btn--accent:hover { background:var(--g2); }
-      .tcb-foh-btn--ghost { background:#fff; color:var(--ink); border-color:var(--line); padding:9px 14px; font-size:13px; }
-      .tcb-foh-btn--ghost:hover { border-color:var(--g); color:var(--g); }
+
+      /* Scoped High-Specificity Buttons (Prevent Theme/Elementor Hover Overrides) */
+      #tcb-foh-root button.tcb-foh-btn,
+      #tcb-foh-root a.tcb-foh-btn {
+        display:inline-flex !important;
+        align-items:center !important;
+        justify-content:center !important;
+        min-height:42px !important;
+        padding:10px 18px !important;
+        border-radius:999px !important;
+        border:1px solid transparent !important;
+        font-size:13px !important;
+        font-weight:700 !important;
+        letter-spacing:.02em !important;
+        text-transform:none !important;
+        cursor:pointer !important;
+        transition:background-color .16s ease, border-color .16s ease, color .16s ease, transform .16s ease !important;
+        text-decoration:none !important;
+        box-shadow:none !important;
+      }
+      #tcb-foh-root button.tcb-foh-btn--primary { background:#176b3b !important; color:#ffffff !important; width:100% !important; font-size:14px !important; }
+      #tcb-foh-root button.tcb-foh-btn--primary:hover,
+      #tcb-foh-root button.tcb-foh-btn--primary:focus-visible { background:#0d4d2b !important; color:#ffffff !important; }
+
+      #tcb-foh-root button.tcb-foh-btn--accent { background:#176b3b !important; color:#ffffff !important; padding:9px 16px !important; }
+      #tcb-foh-root button.tcb-foh-btn--accent:hover,
+      #tcb-foh-root button.tcb-foh-btn--accent:focus-visible { background:#0d4d2b !important; color:#ffffff !important; }
+
+      #tcb-foh-root button.tcb-foh-btn--ghost { background:#ffffff !important; color:#272329 !important; border-color:rgba(39,35,41,.22) !important; padding:9px 14px !important; }
+      #tcb-foh-root button.tcb-foh-btn--ghost:hover,
+      #tcb-foh-root button.tcb-foh-btn--ghost:focus-visible { background:#f3f9ec !important; border-color:#176b3b !important; color:#176b3b !important; }
+
       .tcb-foh-err { color:#b32d2e; font-size:13px; font-weight:700; margin-top:12px; min-height:20px; }
       .tcb-foh-toast { display:none; margin-bottom:16px; padding:12px 16px; border-radius:12px; background:#e6f6ea; border:1px solid #a7ddb5; color:#176b3b; font-size:14px; font-weight:700; }
 
@@ -2016,17 +2136,92 @@ function tcb_render_foh_portal() {
       .tcb-foh-brand small { display:block; color:var(--mut); font-size:12px; margin-top:2px; }
       .tcb-foh-top-actions { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
 
-      /* Interactive 3-Tile Summary Bar */
+      /* Interactive 3-Tile Summary Bar (High-Specificity Theme Protection) */
       .tcb-foh-stats { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:12px; margin-bottom:18px; }
-      .tcb-foh-stat { text-align:left; background:var(--bg); border:2px solid rgba(23,107,59,.18); border-radius:14px; padding:15px 17px; cursor:pointer; transition:transform .15s ease, border-color .15s ease, box-shadow .15s ease; width:100%; font:inherit; }
-      .tcb-foh-stat:hover { transform:translateY(-2px); box-shadow:0 8px 20px rgba(23,107,59,.08); }
-      .tcb-foh-stat--amber { background:var(--amber-bg); border-color:rgba(180,83,9,.22); }
-      .tcb-foh-stat.is-active { border-color:var(--g); box-shadow:0 0 0 2px var(--g) inset; }
-      .tcb-foh-stat--amber.is-active { border-color:var(--amber); box-shadow:0 0 0 2px var(--amber) inset; }
-      .tcb-foh-stat span { display:block; font-size:11px; font-weight:800; text-transform:uppercase; letter-spacing:.07em; color:var(--g); }
-      .tcb-foh-stat--amber span { color:var(--amber); }
-      .tcb-foh-stat strong { display:block; font-size:28px; margin-top:4px; color:var(--ink); line-height:1.1; }
-      .tcb-foh-stat small { display:block; font-size:11px; color:var(--mut); margin-top:4px; }
+      #tcb-foh-root button.tcb-foh-stat {
+        display:flex !important;
+        flex-direction:column !important;
+        align-items:flex-start !important;
+        justify-content:center !important;
+        text-align:left !important;
+        width:100% !important;
+        padding:16px 18px !important;
+        border-radius:14px !important;
+        background:#edf7df !important;
+        border:2px solid #cbe3b8 !important;
+        color:#272329 !important;
+        font-family:inherit !important;
+        font-weight:normal !important;
+        text-transform:none !important;
+        letter-spacing:normal !important;
+        line-height:1.3 !important;
+        box-shadow:none !important;
+        outline:none !important;
+        cursor:pointer !important;
+        transition:background-color .16s ease, border-color .16s ease, box-shadow .16s ease, transform .16s ease !important;
+      }
+      #tcb-foh-root button.tcb-foh-stat:hover,
+      #tcb-foh-root button.tcb-foh-stat:focus-visible {
+        background:#e1f2cc !important;
+        border-color:#176b3b !important;
+        color:#272329 !important;
+        transform:translateY(-2px) !important;
+        box-shadow:0 8px 18px rgba(23,107,59,.10) !important;
+      }
+      #tcb-foh-root button.tcb-foh-stat.is-active {
+        background:#e5f5d3 !important;
+        border-color:#176b3b !important;
+        color:#272329 !important;
+        box-shadow:0 0 0 3px rgba(23,107,59,.16) !important;
+      }
+
+      #tcb-foh-root button.tcb-foh-stat--amber {
+        background:#fffbeb !important;
+        border-color:#f3d285 !important;
+      }
+      #tcb-foh-root button.tcb-foh-stat--amber:hover,
+      #tcb-foh-root button.tcb-foh-stat--amber:focus-visible {
+        background:#fef3c7 !important;
+        border-color:#b45309 !important;
+        color:#272329 !important;
+        transform:translateY(-2px) !important;
+        box-shadow:0 8px 18px rgba(180,83,9,.12) !important;
+      }
+      #tcb-foh-root button.tcb-foh-stat--amber.is-active {
+        background:#fef3c7 !important;
+        border-color:#b45309 !important;
+        color:#272329 !important;
+        box-shadow:0 0 0 3px rgba(180,83,9,.18) !important;
+      }
+
+      #tcb-foh-root button.tcb-foh-stat .tcb-foh-stat__label {
+        display:block !important;
+        font-size:11px !important;
+        font-weight:800 !important;
+        text-transform:uppercase !important;
+        letter-spacing:.07em !important;
+        color:#176b3b !important;
+      }
+      #tcb-foh-root button.tcb-foh-stat--amber .tcb-foh-stat__label {
+        color:#b45309 !important;
+      }
+      #tcb-foh-root button.tcb-foh-stat .tcb-foh-stat__val {
+        display:block !important;
+        font-size:28px !important;
+        font-weight:800 !important;
+        margin-top:5px !important;
+        color:#272329 !important;
+        line-height:1.1 !important;
+      }
+      #tcb-foh-root button.tcb-foh-stat .tcb-foh-stat__sub {
+        display:block !important;
+        font-size:12px !important;
+        font-weight:500 !important;
+        text-transform:none !important;
+        letter-spacing:normal !important;
+        color:#5d655d !important;
+        margin-top:4px !important;
+      }
 
       .tcb-foh-controls { display:grid; grid-template-columns:1.4fr 1fr 1fr; gap:10px; margin-bottom:12px; }
       .tcb-foh-field { width:100%; padding:11px 14px; border:1px solid var(--line); border-radius:10px; font:inherit; font-size:14px; background:#fff; color:var(--ink); }
@@ -2064,6 +2259,7 @@ function tcb_render_foh_portal() {
       .tcb-badge--paid { background:#e6f6ea; color:#176b3b; }
       .tcb-badge--confirmed { background:#e0f2fe; color:#0369a1; }
       .tcb-badge--pending { background:#fef3c7; color:#92400e; }
+      .tcb-badge--muted { background:#f1f5f9; color:#475569; }
       .tcb-badge--failed { background:#fee2e2; color:#991b1b; }
       .tcb-source-tag { display:inline-block; margin-top:3px; padding:2px 7px; border-radius:6px; background:#e0f2fe; color:#0369a1; font-size:10px; font-weight:800; }
       .tcb-note-box { margin-top:6px; padding:8px 10px; background:#fffbeb; border-left:3px solid #d97706; border-radius:6px; font-size:12px; color:#78350f; }
@@ -2101,10 +2297,18 @@ function tcb_render_foh_portal() {
         .tcb-foh-top-actions { width:100%; display:grid; grid-template-columns:1fr 1fr; gap:8px; }
         #tcb-foh-open-add { grid-column:1 / -1; }
         .tcb-foh-stats { grid-template-columns:1fr 1fr; gap:10px; }
-        #tcb-tile-pending { grid-column:1 / -1; display:flex; align-items:center; justify-content:space-between; }
-        #tcb-tile-pending strong { font-size:24px; margin-top:0; }
-        .tcb-foh-stat { padding:12px 14px; }
-        .tcb-foh-stat strong { font-size:24px; }
+        #tcb-foh-root button.tcb-foh-stat { padding:12px 14px !important; }
+        #tcb-foh-root button.tcb-foh-stat .tcb-foh-stat__val { font-size:24px !important; }
+        #tcb-foh-root button#tcb-tile-pending {
+          grid-column:1 / -1 !important;
+          display:grid !important;
+          grid-template-columns:1fr auto !important;
+          align-items:center !important;
+          column-gap:12px !important;
+        }
+        #tcb-foh-root button#tcb-tile-pending .tcb-foh-stat__label { grid-column:1 !important; grid-row:1 !important; }
+        #tcb-foh-root button#tcb-tile-pending .tcb-foh-stat__sub   { grid-column:1 !important; grid-row:2 !important; margin-top:2px !important; }
+        #tcb-foh-root button#tcb-tile-pending .tcb-foh-stat__val   { grid-column:2 !important; grid-row:1 / span 2 !important; margin-top:0 !important; font-size:26px !important; }
         .tcb-foh-controls { grid-template-columns:1fr; gap:8px; }
         .tcb-foh-field, .tcb-foh-pin-input { font-size:16px; }
         .tcb-foh-table-wrap { display:none; }
@@ -2174,21 +2378,19 @@ function tcb_render_foh_portal() {
         <!-- Clickable 3-Tile Summary Bar -->
         <div class="tcb-foh-stats">
           <button type="button" class="tcb-foh-stat is-active" id="tcb-tile-confirmed" data-filter="confirmed">
-            <span>Confirmed Orders</span>
-            <strong id="tcb-stat-orders">0</strong>
-            <small>Paid &amp; Pay on Pickup</small>
+            <span class="tcb-foh-stat__label">Confirmed Orders</span>
+            <strong class="tcb-foh-stat__val" id="tcb-stat-orders">0</strong>
+            <small class="tcb-foh-stat__sub">Paid &amp; Pay on Pickup</small>
           </button>
           <button type="button" class="tcb-foh-stat is-active" id="tcb-tile-sets" data-filter="confirmed">
-            <span>Confirmed Total Sets</span>
-            <strong id="tcb-stat-sets">0</strong>
-            <small>Total turkeys to prepare</small>
+            <span class="tcb-foh-stat__label">Confirmed Total Sets</span>
+            <strong class="tcb-foh-stat__val" id="tcb-stat-sets">0</strong>
+            <small class="tcb-foh-stat__sub">Total turkeys to prepare</small>
           </button>
           <button type="button" class="tcb-foh-stat tcb-foh-stat--amber" id="tcb-tile-pending" data-filter="pending">
-            <div>
-              <span>Pending Orders</span>
-              <small>Unpaid online checkouts</small>
-            </div>
-            <strong id="tcb-stat-pending">0</strong>
+            <span class="tcb-foh-stat__label">Pending Orders</span>
+            <strong class="tcb-foh-stat__val" id="tcb-stat-pending">0</strong>
+            <small class="tcb-foh-stat__sub">No confirmed order yet</small>
           </button>
         </div>
 
@@ -2199,7 +2401,7 @@ function tcb_render_foh_portal() {
           </select>
           <select id="tcb-foh-status-filter" class="tcb-foh-field">
             <option value="confirmed">Paid / Confirmed Only</option>
-            <option value="pending">Pending Only</option>
+            <option value="pending">Pending Only (Unresolved)</option>
             <option value="failed">Failed / Declined Only</option>
             <option value="all">All Statuses (Incl. Pending)</option>
           </select>
@@ -2407,6 +2609,7 @@ function tcb_render_foh_portal() {
       function badgeClassFor(o) {
         if (o.is_paid) return 'tcb-badge--paid';
         if (o.is_confirmed) return 'tcb-badge--confirmed';
+        if (o.is_resolved_pending) return 'tcb-badge--muted';
         if (o.is_pending) return 'tcb-badge--pending';
         return 'tcb-badge--failed';
       }
@@ -2536,6 +2739,7 @@ function tcb_render_foh_portal() {
         tile.addEventListener('click', function(){
           var target = tile.getAttribute('data-filter');
           statusEl.value = (statusEl.value === target) ? 'all' : target;
+          tile.blur();
           renderOrders();
         });
       });
