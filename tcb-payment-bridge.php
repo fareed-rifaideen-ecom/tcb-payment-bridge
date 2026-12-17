@@ -2,14 +2,14 @@
 /*
 Plugin Name: TCB Custom Checkout Bridge
 Plugin URI: https://github.com/fareed-rifaideen-ecom/tcb-payment-bridge
-Description: Custom checkout bridge with dynamic pricing, CSV exports, Trash/Restore, Media Library logo uploader, branded HTML emails with test sender, PIN-protected FOH frontend portal, and deadline enforcement.
-Version: 6.3
+Description: Custom checkout bridge with dynamic pricing, CSV exports, Trash/Restore, manual over-the-counter order entry (Admin & FOH), Media Library logo uploader, branded HTML emails with test sender, PIN-protected FOH frontend portal, and deadline enforcement.
+Version: 6.4
 Author: Fareed M Rifaideen
 */
 
 if ( ! defined( 'ABSPATH' ) ) { exit; }
 
-define( 'TCB_BRIDGE_DB_VERSION', '6.2' );
+define( 'TCB_BRIDGE_DB_VERSION', '6.4' );
 
 // ==========================================
 // 1. DATABASE SETUP & AUTO-MIGRATION
@@ -34,7 +34,7 @@ function tcb_create_local_transaction_table() {
         order_ref varchar(50) NOT NULL,
         item_name varchar(150) DEFAULT '' NOT NULL,
         customer_name varchar(100) NOT NULL,
-        customer_email varchar(100) NOT NULL,
+        customer_email varchar(100) DEFAULT '' NOT NULL,
         customer_phone varchar(50) DEFAULT '' NOT NULL,
         preferred_date varchar(50) DEFAULT '' NOT NULL,
         notes text,
@@ -44,6 +44,7 @@ function tcb_create_local_transaction_table() {
         amount decimal(10,2) NOT NULL,
         ngenius_ref varchar(100) DEFAULT '' NOT NULL,
         status varchar(50) DEFAULT 'Pending' NOT NULL,
+        order_source varchar(50) DEFAULT 'Online' NOT NULL,
         is_trashed tinyint(1) DEFAULT 0 NOT NULL,
         order_date datetime DEFAULT CURRENT_TIMESTAMP NOT NULL,
         PRIMARY KEY  (id)
@@ -70,6 +71,15 @@ function tcb_register_admin_menus() {
     add_submenu_page('tcb-turkey-orders', 'Settings', 'Settings', 'manage_options', 'tcb-settings', 'tcb_render_settings_page');
 }
 
+function tcb_get_manual_status_options() {
+    return array(
+        'Paid - Counter Card',
+        'Paid - Counter Cash',
+        'Paid - Bank Transfer',
+        'Confirmed - Pay on Pickup',
+    );
+}
+
 function tcb_render_order_dashboard() {
     global $wpdb;
     $table_name = $wpdb->prefix . 'tcb_transactions';
@@ -86,16 +96,103 @@ function tcb_render_order_dashboard() {
     ?>
     <div class="wrap">
         <h1 class="wp-heading-inline">Checkout Bridge Orders</h1>
+        <button type="button" id="tcb-toggle-manual-form" class="page-title-action" style="cursor:pointer;">+ Add Manual Order</button>
         <a href="<?php echo esc_url(admin_url('admin.php?action=tcb_export_csv')); ?>" class="page-title-action">Export Active to CSV</a>
         <hr class="wp-header-end">
 
-        <?php if (isset($_GET['trashed']) && $_GET['trashed'] === '1') : ?>
+        <?php if (isset($_GET['manual_added']) && $_GET['manual_added'] === '1') : ?>
+            <div class="notice notice-success is-dismissible">
+                <p>Manual counter order <strong><?php echo esc_html(sanitize_text_field($_GET['ref'] ?? '')); ?></strong> added to the orders list.</p>
+            </div>
+        <?php elseif (isset($_GET['manual_error']) && !empty($_GET['manual_error'])) : ?>
+            <div class="notice notice-error is-dismissible">
+                <p><?php echo esc_html(sanitize_text_field(wp_unslash($_GET['manual_error']))); ?></p>
+            </div>
+        <?php elseif (isset($_GET['trashed']) && $_GET['trashed'] === '1') : ?>
             <div class="notice notice-success is-dismissible"><p>Order moved to Trash.</p></div>
         <?php elseif (isset($_GET['restored']) && $_GET['restored'] === '1') : ?>
             <div class="notice notice-success is-dismissible"><p>Order restored from Trash.</p></div>
         <?php elseif (isset($_GET['deleted']) && $_GET['deleted'] === '1') : ?>
             <div class="notice notice-success is-dismissible"><p>Order permanently deleted.</p></div>
         <?php endif; ?>
+
+        <!-- Collapsible Manual Over-the-Counter Order Form -->
+        <div id="tcb-admin-manual-wrap" style="display:none; background:#fff; border:1px solid #c3c4c7; border-left:4px solid #176b3b; border-radius:6px; padding:18px 22px; margin:14px 0 18px; max-width:980px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+                <h2 style="margin:0; color:#176b3b;">Add Over-the-Counter / Manual Order</h2>
+                <button type="button" id="tcb-close-manual-form" class="button">Close</button>
+            </div>
+            <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" id="tcb-admin-manual-form">
+                <input type="hidden" name="action" value="tcb_add_manual_order" />
+                <?php wp_nonce_field('tcb_add_manual_order_action', 'tcb_manual_order_nonce'); ?>
+
+                <div style="display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:14px;">
+                    <div>
+                        <label for="tcb_m_name" style="display:block; font-weight:600; margin-bottom:4px;">Customer Name *</label>
+                        <input type="text" name="customer_name" id="tcb_m_name" class="regular-text" style="width:100%;" required />
+                    </div>
+                    <div>
+                        <label for="tcb_m_phone" style="display:block; font-weight:600; margin-bottom:4px;">Mobile / WhatsApp *</label>
+                        <input type="tel" name="customer_phone" id="tcb_m_phone" class="regular-text" style="width:100%;" required />
+                    </div>
+                    <div>
+                        <label for="tcb_m_email" style="display:block; font-weight:600; margin-bottom:4px;">Email (Optional for walk-ins)</label>
+                        <input type="email" name="customer_email" id="tcb_m_email" class="regular-text" style="width:100%;" placeholder="guest@example.com" />
+                    </div>
+
+                    <div>
+                        <label for="tcb_m_item" style="display:block; font-weight:600; margin-bottom:4px;">Item Name *</label>
+                        <input type="text" name="item_name" id="tcb_m_item" value="Turkey Takeaway 2026" class="regular-text" style="width:100%;" required />
+                    </div>
+                    <div>
+                        <label for="tcb_m_sets" style="display:block; font-weight:600; margin-bottom:4px;">Quantity (Sets) *</label>
+                        <input type="number" name="sets" id="tcb_m_sets" value="1" min="1" max="50" style="width:100%;" required />
+                    </div>
+                    <div>
+                        <label for="tcb_m_amount" style="display:block; font-weight:600; margin-bottom:4px;">Final Amount (AED) *</label>
+                        <input type="number" name="amount" id="tcb_m_amount" value="600.00" min="0" step="0.01" style="width:100%;" required />
+                    </div>
+
+                    <div>
+                        <label for="tcb_m_date" style="display:block; font-weight:600; margin-bottom:4px;">Pickup Date *</label>
+                        <input type="date" name="pickup_date" id="tcb_m_date" value="2026-12-24" style="width:100%;" required />
+                    </div>
+                    <div>
+                        <label for="tcb_m_time" style="display:block; font-weight:600; margin-bottom:4px;">Pickup Time *</label>
+                        <select name="pickup_time" id="tcb_m_time" style="width:100%;" required></select>
+                    </div>
+                    <div>
+                        <label for="tcb_m_status" style="display:block; font-weight:600; margin-bottom:4px;">Payment Status *</label>
+                        <select name="status" id="tcb_m_status" style="width:100%;" required>
+                            <?php foreach (tcb_get_manual_status_options() as $opt) : ?>
+                                <option value="<?php echo esc_attr($opt); ?>"><?php echo esc_html($opt); ?></option>
+                            <?php endforeach; ?>
+                        </select>
+                    </div>
+
+                    <div>
+                        <label for="tcb_m_ref" style="display:block; font-weight:600; margin-bottom:4px;">POS Receipt / Ref (Optional)</label>
+                        <input type="text" name="pos_ref" id="tcb_m_ref" class="regular-text" style="width:100%;" placeholder="e.g., POS-1042 or Counter" />
+                    </div>
+                    <div>
+                        <label for="tcb_m_staff" style="display:block; font-weight:600; margin-bottom:4px;">Logged By Staff (Optional)</label>
+                        <input type="text" name="staff_name" id="tcb_m_staff" class="regular-text" style="width:100%;" placeholder="Staff name or initials" />
+                    </div>
+                    <div>
+                        <label for="tcb_m_notes" style="display:block; font-weight:600; margin-bottom:4px;">Additional Notes</label>
+                        <input type="text" name="notes" id="tcb_m_notes" class="regular-text" style="width:100%;" placeholder="Allergies or special requests" />
+                    </div>
+                </div>
+
+                <div style="margin-top:14px; display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px;">
+                    <label style="font-weight:600;">
+                        <input type="checkbox" name="send_email" value="yes" />
+                        Send confirmation email now (Team + Customer if email provided)
+                    </label>
+                    <button type="submit" class="button button-primary">Save Manual Order</button>
+                </div>
+            </form>
+        </div>
 
         <ul class="subsubsub">
             <li class="all">
@@ -114,15 +211,15 @@ function tcb_render_order_dashboard() {
             <thead>
                 <tr>
                     <th style="width: 105px;">Order Date</th>
-                    <th style="width: 165px;">Order Ref</th>
+                    <th style="width: 170px;">Order Ref</th>
                     <th>Item</th>
                     <th>Customer</th>
                     <th>Contact Info</th>
-                    <th style="width: 155px;">Pickup Schedule</th>
+                    <th style="width: 150px;">Pickup Schedule</th>
                     <th style="width: 48px;">Qty</th>
                     <th style="width: 85px;">Promo</th>
                     <th style="width: 95px;">Total Paid</th>
-                    <th style="width: 125px;">Status</th>
+                    <th style="width: 135px;">Status</th>
                 </tr>
             </thead>
             <tbody>
@@ -130,13 +227,27 @@ function tcb_render_order_dashboard() {
                     <tr><td colspan="10"><?php echo ($view === 'trash') ? 'Trash is empty.' : 'No orders found.'; ?></td></tr>
                 <?php else : ?>
                     <?php foreach ($results as $row) : 
-                        $status_color = (strpos($row->status, 'Paid') !== false) ? 'color: #176b3b; font-weight: bold;' : ((strpos($row->status, 'Pending') !== false) ? 'color: #b45309;' : 'color: #dc2626;');
+                        if (stripos($row->status, 'Paid') !== false) {
+                            $status_color = 'color: #176b3b; font-weight: bold;';
+                        } elseif (stripos($row->status, 'Confirmed') !== false) {
+                            $status_color = 'color: #0369a1; font-weight: bold;';
+                        } elseif (stripos($row->status, 'Pending') !== false) {
+                            $status_color = 'color: #b45309;';
+                        } else {
+                            $status_color = 'color: #dc2626;';
+                        }
+
                         $schedule = tcb_parse_pickup_schedule($row->preferred_date);
+                        $source_label = !empty($row->order_source) ? $row->order_source : 'Online';
+                        $is_manual = (stripos($source_label, 'Manual') !== false);
                     ?>
                         <tr>
                             <td><?php echo esc_html(date('M d, H:i', strtotime($row->order_date))); ?></td>
                             <td>
                                 <strong><?php echo esc_html($row->order_ref); ?></strong>
+                                <?php if ($is_manual) : ?>
+                                    <br><span style="display:inline-block; margin-top:2px; background:#e0f2fe; color:#0369a1; padding:1px 6px; border-radius:4px; font-size:10px; font-weight:700;"><?php echo esc_html($source_label); ?></span>
+                                <?php endif; ?>
                                 <div class="row-actions">
                                     <?php if ($view === 'trash') : 
                                         $restore_url = wp_nonce_url(admin_url('admin-post.php?action=tcb_restore_order&id=' . $row->id), 'tcb_restore_order_' . $row->id);
@@ -155,11 +266,15 @@ function tcb_render_order_dashboard() {
                             <td>
                                 <?php echo esc_html($row->customer_name); ?>
                                 <?php if (!empty($row->notes)) : ?>
-                                    <br><small style="color:#666;">Note: <?php echo esc_html(wp_trim_words($row->notes, 12)); ?></small>
+                                    <br><small style="color:#666;">Note: <?php echo esc_html(wp_trim_words($row->notes, 14)); ?></small>
                                 <?php endif; ?>
                             </td>
                             <td>
-                                <a href="mailto:<?php echo esc_attr($row->customer_email); ?>"><?php echo esc_html($row->customer_email); ?></a><br>
+                                <?php if (!empty($row->customer_email)) : ?>
+                                    <a href="mailto:<?php echo esc_attr($row->customer_email); ?>"><?php echo esc_html($row->customer_email); ?></a><br>
+                                <?php else : ?>
+                                    <span style="color:#888; font-size:12px;">No email</span><br>
+                                <?php endif; ?>
                                 <small><?php echo esc_html($row->customer_phone); ?></small>
                             </td>
                             <td>
@@ -180,15 +295,191 @@ function tcb_render_order_dashboard() {
             </tbody>
         </table>
     </div>
+
+    <script>
+    (function(){
+        var toggleBtn = document.getElementById('tcb-toggle-manual-form');
+        var closeBtn  = document.getElementById('tcb-close-manual-form');
+        var wrap      = document.getElementById('tcb-admin-manual-wrap');
+        var setsInput = document.getElementById('tcb_m_sets');
+        var amtInput  = document.getElementById('tcb_m_amount');
+        var dateInput = document.getElementById('tcb_m_date');
+        var timeSel   = document.getElementById('tcb_m_time');
+        var manualAmtEdited = false;
+
+        function populateTimes(dateStr) {
+            if (!timeSel) return;
+            var prev = timeSel.value;
+            var parts = (dateStr || '').split('-');
+            var month = parts.length === 3 ? parseInt(parts[1], 10) : 0;
+            var day   = parts.length === 3 ? parseInt(parts[2], 10) : 0;
+            var endHour = (month === 12 && (day === 24 || day === 25)) ? 15 : 19;
+
+            timeSel.innerHTML = '';
+            for (var h = 11; h <= endHour; h++) {
+                var dispH = h > 12 ? h - 12 : h;
+                var ampm  = h >= 12 ? 'PM' : 'AM';
+                var opt   = document.createElement('option');
+                opt.value = h + ':00';
+                opt.textContent = dispH + ':00 ' + ampm;
+                timeSel.appendChild(opt);
+            }
+            if (prev && timeSel.querySelector('option[value="' + prev + '"]')) {
+                timeSel.value = prev;
+            }
+        }
+
+        if (dateInput) {
+            populateTimes(dateInput.value);
+            dateInput.addEventListener('change', function(){ populateTimes(this.value); });
+        }
+
+        if (amtInput) {
+            amtInput.addEventListener('input', function(){ manualAmtEdited = true; });
+        }
+
+        if (setsInput && amtInput) {
+            setsInput.addEventListener('input', function(){
+                if (!manualAmtEdited) {
+                    var q = parseInt(this.value, 10) || 0;
+                    amtInput.value = (q * 600).toFixed(2);
+                }
+            });
+        }
+
+        if (toggleBtn && wrap) {
+            toggleBtn.addEventListener('click', function(){
+                wrap.style.display = (wrap.style.display === 'none') ? 'block' : 'none';
+            });
+        }
+        if (closeBtn && wrap) {
+            closeBtn.addEventListener('click', function(){ wrap.style.display = 'none'; });
+        }
+    }());
+    </script>
     <?php
 }
 
 // ==========================================
-// 3. TRASH, RESTORE & PERMANENT DELETE HANDLERS
+// 3. MANUAL ORDER ENGINE + TRASH/RESTORE HANDLERS
 // ==========================================
+function tcb_insert_manual_order($raw_data, $source = 'Manual - Admin') {
+    global $wpdb;
+
+    $customer_name  = isset($raw_data['customer_name']) ? sanitize_text_field(wp_unslash($raw_data['customer_name'])) : '';
+    $customer_phone = isset($raw_data['customer_phone']) ? sanitize_text_field(wp_unslash($raw_data['customer_phone'])) : '';
+    $customer_email = isset($raw_data['customer_email']) ? sanitize_email(wp_unslash($raw_data['customer_email'])) : '';
+    $item_name      = isset($raw_data['item_name']) ? sanitize_text_field(wp_unslash($raw_data['item_name'])) : 'Turkey Takeaway 2026';
+    $sets           = isset($raw_data['sets']) ? intval($raw_data['sets']) : 0;
+    $pickup_date    = isset($raw_data['pickup_date']) ? sanitize_text_field(wp_unslash($raw_data['pickup_date'])) : '';
+    $pickup_time    = isset($raw_data['pickup_time']) ? sanitize_text_field(wp_unslash($raw_data['pickup_time'])) : '';
+    $status         = isset($raw_data['status']) ? sanitize_text_field(wp_unslash($raw_data['status'])) : '';
+    $amount         = isset($raw_data['amount']) ? round(floatval($raw_data['amount']), 2) : -1;
+    $pos_ref        = isset($raw_data['pos_ref']) ? sanitize_text_field(wp_unslash($raw_data['pos_ref'])) : '';
+    $staff_name     = isset($raw_data['staff_name']) ? sanitize_text_field(wp_unslash($raw_data['staff_name'])) : '';
+    $notes          = isset($raw_data['notes']) ? sanitize_textarea_field(wp_unslash($raw_data['notes'])) : '';
+    $send_email     = (isset($raw_data['send_email']) && $raw_data['send_email'] === 'yes');
+
+    if (empty($customer_name) || empty($customer_phone) || $sets < 1 || empty($pickup_date) || empty($pickup_time)) {
+        return new WP_Error('missing_fields', 'Please complete Customer Name, Phone, Quantity, Pickup Date, and Pickup Time.');
+    }
+
+    if (!empty($customer_email) && !is_email($customer_email)) {
+        return new WP_Error('invalid_email', 'Please enter a valid customer email address or leave it blank.');
+    }
+
+    if (!in_array($status, tcb_get_manual_status_options(), true)) {
+        return new WP_Error('invalid_status', 'Invalid payment status selected.');
+    }
+
+    if ($amount < 0) {
+        $amount = $sets * 600.00;
+    }
+
+    if (empty($item_name)) {
+        $item_name = 'Turkey Takeaway 2026';
+    }
+
+    $preferred_date = $pickup_date . ' at ' . $pickup_time;
+    $gateway_ref    = !empty($pos_ref) ? $pos_ref : 'Over the Counter';
+
+    if (!empty($staff_name)) {
+        $staff_tag = '[Logged by: ' . $staff_name . ']';
+        $notes = !empty($notes) ? ($notes . ' ' . $staff_tag) : $staff_tag;
+    }
+
+    $base_total   = $sets * 600.00;
+    $discount_amt = ($amount < $base_total) ? round($base_total - $amount, 2) : 0.00;
+    $order_ref    = 'TCB-OTC-' . strtoupper(substr(uniqid(), -6));
+    $table_name   = $wpdb->prefix . 'tcb_transactions';
+
+    $inserted = $wpdb->insert(
+        $table_name,
+        array(
+            'order_ref'       => $order_ref,
+            'item_name'       => $item_name,
+            'customer_name'   => $customer_name,
+            'customer_email'  => $customer_email,
+            'customer_phone'  => $customer_phone,
+            'preferred_date'  => $preferred_date,
+            'notes'           => $notes,
+            'sets'            => $sets,
+            'promo_code'      => '',
+            'discount_amount' => $discount_amt,
+            'amount'          => $amount,
+            'ngenius_ref'     => $gateway_ref,
+            'status'          => $status,
+            'order_source'    => sanitize_text_field($source),
+            'is_trashed'      => 0,
+        ),
+        array('%s', '%s', '%s', '%s', '%s', '%s', '%s', '%d', '%s', '%f', '%f', '%s', '%s', '%s', '%d')
+    );
+
+    if ($inserted === false) {
+        return new WP_Error('db_error', 'Database error: could not save manual order.');
+    }
+
+    if ($send_email) {
+        $order_data = $wpdb->get_row($wpdb->prepare("SELECT * FROM $table_name WHERE order_ref = %s", $order_ref), ARRAY_A);
+        if ($order_data) {
+            tcb_send_new_order_email($order_data);
+        }
+    }
+
+    return array(
+        'order_ref' => $order_ref,
+        'emailed'   => $send_email,
+    );
+}
+
+add_action('admin_post_tcb_add_manual_order', 'tcb_handle_add_manual_order');
 add_action('admin_post_tcb_trash_order', 'tcb_handle_trash_order');
 add_action('admin_post_tcb_restore_order', 'tcb_handle_restore_order');
 add_action('admin_post_tcb_delete_order_permanent', 'tcb_handle_delete_order_permanent');
+
+function tcb_handle_add_manual_order() {
+    if (!current_user_can('manage_options')) { wp_die('Unauthorized'); }
+    if (!isset($_POST['tcb_manual_order_nonce']) || !wp_verify_nonce($_POST['tcb_manual_order_nonce'], 'tcb_add_manual_order_action')) {
+        wp_die('Security check failed.');
+    }
+
+    $result = tcb_insert_manual_order($_POST, 'Manual - Admin');
+
+    if (is_wp_error($result)) {
+        wp_redirect(add_query_arg(array(
+            'page'         => 'tcb-turkey-orders',
+            'manual_error' => rawurlencode($result->get_error_message()),
+        ), admin_url('admin.php')));
+        exit;
+    }
+
+    wp_redirect(add_query_arg(array(
+        'page'         => 'tcb-turkey-orders',
+        'manual_added' => '1',
+        'ref'          => rawurlencode($result['order_ref']),
+    ), admin_url('admin.php')));
+    exit;
+}
 
 function tcb_handle_trash_order() {
     if (!current_user_can('manage_options')) { wp_die('Unauthorized'); }
@@ -306,7 +597,6 @@ function tcb_render_settings_page() {
     $customer_subject = get_option('tcb_customer_email_subject', $defaults['customer_subject']);
     $customer_body    = get_option('tcb_customer_email_body', $defaults['customer_body']);
 
-    // Read one-time test email diagnostic report if present
     $report_key = 'tcb_test_email_report_' . get_current_user_id();
     $report     = get_transient($report_key);
     if ($report) {
@@ -364,7 +654,7 @@ function tcb_render_settings_page() {
                         <input type="text" name="tcb_foh_portal_pin" id="tcb_foh_portal_pin" value="<?php echo esc_attr($foh_pin); ?>" class="regular-text" style="max-width: 220px; font-weight: bold; letter-spacing: 0.1em;" required />
                         <p class="description">
                             Create any WordPress page (e.g., <code>/foh-orders/</code>) and paste the shortcode <code>[tcb_foh_orders]</code>.<br>
-                            Share that link and this PIN with the FOH team. Changing the PIN immediately locks out older sessions.
+                            Share that link and this PIN with the FOH team to review orders and add counter bookings. Changing the PIN immediately locks out older sessions.
                         </p>
                     </td>
                 </tr>
@@ -578,8 +868,8 @@ function tcb_handle_send_test_email() {
         wp_die('Security check failed.');
     }
 
-    $to_email = isset($_POST['tcb_test_email_to']) ? sanitize_email($_POST['tcb_test_email_to']) : '';
-    $type     = isset($_POST['tcb_test_email_type']) ? sanitize_text_field($_POST['tcb_test_email_type']) : 'both';
+    $to_email   = isset($_POST['tcb_test_email_to']) ? sanitize_email($_POST['tcb_test_email_to']) : '';
+    $type       = isset($_POST['tcb_test_email_type']) ? sanitize_text_field($_POST['tcb_test_email_type']) : 'both';
     $report_key = 'tcb_test_email_report_' . get_current_user_id();
 
     if (empty($to_email) || !is_email($to_email)) {
@@ -606,6 +896,7 @@ function tcb_handle_send_test_email() {
         'amount'          => 1100.00,
         'ngenius_ref'     => 'TEST-NGENIUS-REF-001',
         'status'          => 'Paid - CAPTURED (Test)',
+        'order_source'    => 'Online',
     );
 
     $last_mail_error = '';
@@ -631,7 +922,7 @@ function tcb_handle_send_test_email() {
     }
 
     if ($type === 'both') {
-        usleep(400000); // Short 0.4s pause so SMTP relays do not throttle back-to-back test sends
+        usleep(400000);
     }
 
     if ($type === 'both' || $type === 'customer') {
@@ -657,6 +948,18 @@ function tcb_handle_send_test_email() {
     exit;
 }
 
+function tcb_csv_safe_cell($value) {
+    $str = (string) $value;
+    if ($str === '') {
+        return '';
+    }
+    // Guard Excel formula prefixes while leaving standard phone numbers like +971 50 123 4567 intact
+    if (preg_match('/^[=@\t\r]/', $str) || preg_match('/^[+-](?![0-9\s\-()]+$)/', $str)) {
+        return "'" . $str;
+    }
+    return $str;
+}
+
 add_action('admin_action_tcb_export_csv', 'tcb_export_orders_csv');
 
 function tcb_export_orders_csv() {
@@ -671,17 +974,33 @@ function tcb_export_orders_csv() {
     $output = fopen('php://output', 'w');
     
     fputcsv($output, array(
-        'Order Ref', 'Item Name', 'Customer Name', 'Email', 'Phone', 'Pickup Date', 'Pickup Time', 'Qty', 'Promo Code', 'Discount (AED)', 'Amount Paid (AED)', 'Gateway Ref', 'Status', 'Order Placed On', 'Notes'
+        'Order Ref', 'Order Source', 'Item Name', 'Customer Name', 'Email', 'Phone', 'Pickup Date', 'Pickup Time', 'Qty', 'Promo Code', 'Discount (AED)', 'Amount Paid (AED)', 'Gateway / POS Ref', 'Status', 'Order Placed On', 'Notes'
     ));
 
     foreach ($results as $row) {
         $schedule = explode(' at ', $row['preferred_date']);
         $pickup_date = isset($schedule[0]) ? $schedule[0] : $row['preferred_date'];
         $pickup_time = isset($schedule[1]) ? $schedule[1] : '';
+        $source = !empty($row['order_source']) ? $row['order_source'] : 'Online';
 
-        fputcsv($output, array(
-            $row['order_ref'], $row['item_name'], $row['customer_name'], $row['customer_email'], $row['customer_phone'], $pickup_date, $pickup_time, $row['sets'], $row['promo_code'], $row['discount_amount'], $row['amount'], $row['ngenius_ref'], $row['status'], $row['order_date'], $row['notes']
-        ));
+        fputcsv($output, array_map('tcb_csv_safe_cell', array(
+            $row['order_ref'],
+            $source,
+            $row['item_name'],
+            $row['customer_name'],
+            $row['customer_email'],
+            $row['customer_phone'],
+            $pickup_date,
+            $pickup_time,
+            $row['sets'],
+            $row['promo_code'],
+            $row['discount_amount'],
+            $row['amount'],
+            $row['ngenius_ref'],
+            $row['status'],
+            $row['order_date'],
+            $row['notes']
+        )));
     }
     
     fclose($output);
@@ -799,7 +1118,7 @@ function tcb_ajax_validate_promo() {
 }
 
 // ==========================================
-// 8. AJAX: FINAL PAYMENT PROCESSOR
+// 8. AJAX: PUBLIC ONLINE PAYMENT PROCESSOR
 // ==========================================
 add_action('wp_ajax_nopriv_tcb_process_turkey', 'tcb_process_turkey_payment');
 add_action('wp_ajax_tcb_process_turkey', 'tcb_process_turkey_payment');
@@ -807,7 +1126,7 @@ add_action('wp_ajax_tcb_process_turkey', 'tcb_process_turkey_payment');
 function tcb_process_turkey_payment() {
     $item_name  = isset($_POST['cb_item_name']) ? sanitize_text_field($_POST['cb_item_name']) : 'Turkey Takeaway 2026';
     
-    // Enforce Deadline Server-Side for the Turkey Campaign (Dubai Time)
+    // Enforce Deadline Server-Side for the Public Turkey Campaign (Dubai Time)
     if (strpos(strtolower($item_name), 'turkey') !== false) {
         $deadline_timestamp = strtotime('2026-12-22T23:59:59+04:00');
         if (time() > $deadline_timestamp) {
@@ -854,21 +1173,26 @@ function tcb_process_turkey_payment() {
     $local_order_id = 'TCB-' . strtoupper(uniqid());
     $table_name = $wpdb->prefix . 'tcb_transactions';
 
-    $wpdb->insert($table_name, array(
-        'order_ref'      => $local_order_id,
-        'item_name'      => $item_name,
-        'customer_name'  => trim($first_name . ' ' . $last_name),
-        'customer_email' => $email,
-        'customer_phone' => $phone,
-        'preferred_date' => $date,
-        'notes'          => $notes,
-        'sets'           => $sets,
-        'promo_code'     => $promo,
-        'discount_amount'=> $discount_amt,
-        'amount'         => $final_amount,
-        'status'         => 'Pending',
-        'is_trashed'     => 0
-    ));
+    $wpdb->insert(
+        $table_name,
+        array(
+            'order_ref'       => $local_order_id,
+            'item_name'       => $item_name,
+            'customer_name'   => trim($first_name . ' ' . $last_name),
+            'customer_email'  => $email,
+            'customer_phone'  => $phone,
+            'preferred_date'  => $date,
+            'notes'           => $notes,
+            'sets'            => $sets,
+            'promo_code'      => $promo,
+            'discount_amount' => $discount_amt,
+            'amount'          => $final_amount,
+            'status'          => 'Pending',
+            'order_source'    => 'Online',
+            'is_trashed'      => 0
+        ),
+        array('%s', '%s', '%s', '%s', '%s', '%s', '%s', '%d', '%s', '%f', '%f', '%s', '%s', '%d')
+    );
 
     if ($final_amount <= 0) {
         $wpdb->update($table_name, array('status' => 'Paid - 100% Free VIP'), array('order_ref' => $local_order_id));
@@ -962,7 +1286,6 @@ function tcb_render_verification_status() {
     return '<p>Unable to verify payment status. Please contact the restaurant.</p>';
 }
 
-// Parse combined "YYYY-MM-DD at HH:MM" into formatted Pickup Date & Pickup Time
 function tcb_parse_pickup_schedule($preferred_date) {
     $raw = trim((string) $preferred_date);
     $parts = explode(' at ', $raw);
@@ -988,11 +1311,11 @@ function tcb_parse_pickup_schedule($preferred_date) {
     );
 }
 
-// Build responsive summary table for HTML emails
 function tcb_build_order_details_table($order_data, $is_admin = false) {
     $schedule = tcb_parse_pickup_schedule($order_data['preferred_date']);
     $discount = floatval($order_data['discount_amount']);
     $amount   = floatval($order_data['amount']);
+    $email_display = !empty($order_data['customer_email']) ? esc_html($order_data['customer_email']) : 'Not provided';
 
     $rows = array(
         'Order Reference'  => esc_html($order_data['order_ref']),
@@ -1002,7 +1325,7 @@ function tcb_build_order_details_table($order_data, $is_admin = false) {
         'Pickup Time'      => '<strong>' . esc_html($schedule['time']) . '</strong>',
         'Customer Name'    => esc_html($order_data['customer_name']),
         'Phone / WhatsApp' => esc_html($order_data['customer_phone']),
-        'Email Address'    => esc_html($order_data['customer_email']),
+        'Email Address'    => $email_display,
     );
 
     if (!empty($order_data['promo_code'])) {
@@ -1012,11 +1335,12 @@ function tcb_build_order_details_table($order_data, $is_admin = false) {
         $rows['Discount'] = '- AED ' . number_format($discount, 2);
     }
 
-    $rows['Total Paid'] = '<strong style="color:#176b3b; font-size:16px;">AED ' . number_format($amount, 2) . '</strong>';
+    $rows['Total Amount'] = '<strong style="color:#176b3b; font-size:16px;">AED ' . number_format($amount, 2) . '</strong>';
 
     if ($is_admin) {
-        $rows['Payment Status'] = esc_html($order_data['status']);
-        $rows['Gateway Ref']    = esc_html($order_data['ngenius_ref'] ?: 'N/A (100% Free VIP)');
+        $rows['Order Source']      = esc_html(!empty($order_data['order_source']) ? $order_data['order_source'] : 'Online');
+        $rows['Payment Status']    = esc_html($order_data['status']);
+        $rows['Gateway / POS Ref'] = esc_html($order_data['ngenius_ref'] ?: 'N/A (100% Free VIP)');
     }
 
     $html  = '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%; border-collapse:collapse; margin:20px 0; border:1px solid #d9e8cb; border-radius:10px; overflow:hidden;">';
@@ -1033,19 +1357,19 @@ function tcb_build_order_details_table($order_data, $is_admin = false) {
     return $html;
 }
 
-// Replace merge tags safely for Subject (plain text) or Body (HTML)
 function tcb_replace_email_placeholders($template, $order_data, $for_html = true, $is_admin = false) {
     $schedule  = tcb_parse_pickup_schedule($order_data['preferred_date']);
     $notes_raw = !empty($order_data['notes']) ? $order_data['notes'] : 'None provided';
     $promo_raw = !empty($order_data['promo_code']) ? $order_data['promo_code'] : 'None';
     $ref_raw   = !empty($order_data['ngenius_ref']) ? $order_data['ngenius_ref'] : 'N/A (100% Free VIP)';
+    $email_raw = !empty($order_data['customer_email']) ? $order_data['customer_email'] : 'Not provided';
 
     $replacements = array(
         '{order_ref}'       => $for_html ? esc_html($order_data['order_ref']) : $order_data['order_ref'],
         '{item_name}'       => $for_html ? esc_html($order_data['item_name']) : $order_data['item_name'],
         '{sets}'            => $for_html ? esc_html($order_data['sets']) : $order_data['sets'],
         '{customer_name}'   => $for_html ? esc_html($order_data['customer_name']) : $order_data['customer_name'],
-        '{customer_email}'  => $for_html ? esc_html($order_data['customer_email']) : $order_data['customer_email'],
+        '{customer_email}'  => $for_html ? esc_html($email_raw) : $email_raw,
         '{customer_phone}'  => $for_html ? esc_html($order_data['customer_phone']) : $order_data['customer_phone'],
         '{pickup_date}'     => $for_html ? esc_html($schedule['date']) : $schedule['date'],
         '{pickup_time}'     => $for_html ? esc_html($schedule['time']) : $schedule['time'],
@@ -1064,14 +1388,12 @@ function tcb_replace_email_placeholders($template, $order_data, $for_html = true
     return strtr($template, $replacements);
 }
 
-// Wrap editable HTML body in a branded, mobile-optimized email container
 function tcb_wrap_html_email($title, $inner_html) {
     $defaults   = tcb_get_email_defaults();
     $logo_url   = get_option('tcb_email_logo_url', $defaults['logo_url']);
     $logo_width = tcb_sanitize_logo_width(get_option('tcb_email_logo_width', $defaults['logo_width']));
     $mobile_w   = min($logo_width, 145);
 
-    $header_markup = '';
     if (!empty($logo_url)) {
         $header_markup = '<tr>
             <td align="center" style="background-color:#ffffff; padding:24px 24px 18px; border-bottom:4px solid #176b3b;">
@@ -1168,7 +1490,6 @@ function tcb_send_admin_order_email($order_data, $override_to = '', $is_test = f
         'From: ' . $from_name . ' <' . $from_email . '>',
     );
 
-    // Only set Reply-To to customer if not a test and customer email is not in the team recipient list
     $cust_email = isset($order_data['customer_email']) ? sanitize_email($order_data['customer_email']) : '';
     if (!$is_test && !empty($cust_email) && is_email($cust_email) && !in_array(strtolower($cust_email), $admin_to_list, true)) {
         $cust_name_clean = tcb_clean_header_value($order_data['customer_name']);
@@ -1222,7 +1543,7 @@ function tcb_send_new_order_email($order_data) {
 }
 
 // ==========================================
-// 10. FRONTEND FOH ORDERS PORTAL (PIN PROTECTED)
+// 10. FRONTEND FOH ORDERS PORTAL (PIN PROTECTED + MANUAL ENTRY)
 // ==========================================
 function tcb_foh_get_client_ip() {
     if (!empty($_SERVER['HTTP_CF_CONNECTING_IP'])) {
@@ -1235,12 +1556,7 @@ function tcb_foh_make_token($pin) {
     return wp_hash('tcb_foh_access|' . $pin, 'auth');
 }
 
-add_action('wp_ajax_nopriv_tcb_foh_fetch_orders', 'tcb_ajax_foh_fetch_orders');
-add_action('wp_ajax_tcb_foh_fetch_orders', 'tcb_ajax_foh_fetch_orders');
-
-function tcb_ajax_foh_fetch_orders() {
-    nocache_headers();
-
+function tcb_foh_verify_request_auth() {
     $defaults   = tcb_get_email_defaults();
     $stored_pin = (string) get_option('tcb_foh_portal_pin', $defaults['foh_pin']);
     $valid_tok  = tcb_foh_make_token($stored_pin);
@@ -1248,25 +1564,31 @@ function tcb_ajax_foh_fetch_orders() {
     $submitted_pin   = isset($_POST['pin']) ? trim(sanitize_text_field($_POST['pin'])) : '';
     $submitted_token = isset($_POST['token']) ? trim(sanitize_text_field($_POST['token'])) : '';
 
-    // Rate-limit failed PIN attempts per IP (10 tries per 15 minutes)
     $ip_key   = 'tcb_foh_fails_' . md5(tcb_foh_get_client_ip());
     $failures = (int) get_transient($ip_key);
     if ($failures >= 10) {
         wp_send_json_error('Too many failed PIN attempts. Please wait 15 minutes and try again.');
     }
 
-    $authorized = false;
     if (!empty($submitted_token) && hash_equals($valid_tok, $submitted_token)) {
-        $authorized = true;
-    } elseif (!empty($submitted_pin) && hash_equals($stored_pin, $submitted_pin)) {
-        $authorized = true;
-        delete_transient($ip_key);
+        return $valid_tok;
     }
 
-    if (!$authorized) {
-        set_transient($ip_key, $failures + 1, 15 * MINUTE_IN_SECONDS);
-        wp_send_json_error('Invalid PIN code. Please try again.');
+    if (!empty($submitted_pin) && hash_equals($stored_pin, $submitted_pin)) {
+        delete_transient($ip_key);
+        return $valid_tok;
     }
+
+    set_transient($ip_key, $failures + 1, 15 * MINUTE_IN_SECONDS);
+    wp_send_json_error('Invalid PIN code. Please try again.');
+}
+
+add_action('wp_ajax_nopriv_tcb_foh_fetch_orders', 'tcb_ajax_foh_fetch_orders');
+add_action('wp_ajax_tcb_foh_fetch_orders', 'tcb_ajax_foh_fetch_orders');
+
+function tcb_ajax_foh_fetch_orders() {
+    nocache_headers();
+    $valid_tok = tcb_foh_verify_request_auth();
 
     global $wpdb;
     $table_name = $wpdb->prefix . 'tcb_transactions';
@@ -1274,11 +1596,13 @@ function tcb_ajax_foh_fetch_orders() {
 
     $orders = array();
     foreach ($rows as $row) {
-        $schedule = tcb_parse_pickup_schedule($row['preferred_date']);
-        $is_paid  = (stripos($row['status'], 'Paid') !== false);
+        $schedule     = tcb_parse_pickup_schedule($row['preferred_date']);
+        $is_paid      = (stripos($row['status'], 'Paid') !== false);
+        $is_confirmed = ($is_paid || stripos($row['status'], 'Confirmed') !== false);
 
         $orders[] = array(
             'order_ref'      => $row['order_ref'],
+            'order_source'   => !empty($row['order_source']) ? $row['order_source'] : 'Online',
             'item_name'      => $row['item_name'],
             'customer_name'  => $row['customer_name'],
             'customer_email' => $row['customer_email'],
@@ -1291,15 +1615,40 @@ function tcb_ajax_foh_fetch_orders() {
             'amount'         => number_format((float) $row['amount'], 2),
             'status'         => $row['status'],
             'is_paid'        => $is_paid,
+            'is_confirmed'   => $is_confirmed,
             'notes'          => $row['notes'],
             'order_date'     => date('M j, Y · g:i A', strtotime($row['order_date'])),
         );
     }
 
     wp_send_json_success(array(
-        'token'  => $valid_tok,
-        'orders' => $orders,
-        'synced' => current_time('M j, Y · g:i A'),
+        'token'       => $valid_tok,
+        'write_nonce' => wp_create_nonce('tcb_foh_add_order'),
+        'orders'      => $orders,
+        'synced'      => current_time('M j, Y · g:i A'),
+    ));
+}
+
+add_action('wp_ajax_nopriv_tcb_foh_add_order', 'tcb_ajax_foh_add_order');
+add_action('wp_ajax_tcb_foh_add_order', 'tcb_ajax_foh_add_order');
+
+function tcb_ajax_foh_add_order() {
+    nocache_headers();
+    tcb_foh_verify_request_auth();
+
+    $nonce = isset($_POST['write_nonce']) ? sanitize_text_field($_POST['write_nonce']) : '';
+    if (empty($nonce) || !wp_verify_nonce($nonce, 'tcb_foh_add_order')) {
+        wp_send_json_error('Session expired. Please click Refresh and try again.');
+    }
+
+    $result = tcb_insert_manual_order($_POST, 'Manual - FOH');
+    if (is_wp_error($result)) {
+        wp_send_json_error($result->get_error_message());
+    }
+
+    wp_send_json_success(array(
+        'order_ref' => $result['order_ref'],
+        'message'   => 'Counter order ' . $result['order_ref'] . ' added successfully.',
     ));
 }
 
@@ -1324,9 +1673,12 @@ function tcb_render_foh_portal() {
       .tcb-foh-btn { display:inline-flex; align-items:center; justify-content:center; padding:12px 20px; border-radius:999px; border:1px solid transparent; font-size:14px; font-weight:700; cursor:pointer; transition:.2s ease; }
       .tcb-foh-btn--primary { background:var(--g); color:#fff; width:100%; }
       .tcb-foh-btn--primary:hover { background:var(--g2); }
+      .tcb-foh-btn--accent { background:var(--g); color:#fff; padding:9px 16px; font-size:13px; }
+      .tcb-foh-btn--accent:hover { background:var(--g2); }
       .tcb-foh-btn--ghost { background:#fff; color:var(--ink); border-color:var(--line); padding:9px 15px; font-size:13px; }
       .tcb-foh-btn--ghost:hover { border-color:var(--g); color:var(--g); }
       .tcb-foh-err { color:#b32d2e; font-size:13px; font-weight:700; margin-top:12px; min-height:20px; }
+      .tcb-foh-toast { display:none; margin-bottom:16px; padding:12px 16px; border-radius:12px; background:#e6f6ea; border:1px solid #a7ddb5; color:#176b3b; font-size:14px; font-weight:700; }
 
       .tcb-foh-top { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:16px; padding-bottom:18px; border-bottom:1px solid var(--line); margin-bottom:20px; }
       .tcb-foh-brand { display:flex; align-items:center; gap:14px; }
@@ -1350,17 +1702,30 @@ function tcb_render_foh_portal() {
       .tcb-foh-table tr:last-child td { border-bottom:0; }
       .tcb-badge { display:inline-block; padding:4px 9px; border-radius:999px; font-size:11px; font-weight:800; }
       .tcb-badge--paid { background:#e6f6ea; color:#176b3b; }
+      .tcb-badge--confirmed { background:#e0f2fe; color:#0369a1; }
       .tcb-badge--pending { background:#fef3c7; color:#92400e; }
       .tcb-badge--failed { background:#fee2e2; color:#991b1b; }
+      .tcb-source-tag { display:inline-block; margin-top:4px; padding:2px 7px; border-radius:6px; background:#e0f2fe; color:#0369a1; font-size:10px; font-weight:800; }
       .tcb-note-box { margin-top:6px; padding:7px 10px; background:#fffbeb; border-left:3px solid #d97706; border-radius:6px; font-size:12px; color:#78350f; }
       .tcb-foh-empty { text-align:center; padding:32px 16px; color:var(--mut); }
 
+      /* Modal for Manual Counter Order */
+      .tcb-foh-modal-bg { display:none; position:fixed; inset:0; z-index:99999; background:rgba(15,23,18,.58); padding:16px; overflow-y:auto; align-items:center; justify-content:center; }
+      .tcb-foh-modal-bg.is-open { display:flex; }
+      .tcb-foh-modal { background:#fff; border-radius:20px; width:100%; max-width:680px; padding:26px 24px; box-shadow:0 24px 64px rgba(0,0,0,.22); margin:auto; }
+      .tcb-foh-modal-head { display:flex; justify-content:space-between; align-items:center; margin-bottom:16px; padding-bottom:12px; border-bottom:1px solid var(--line); }
+      .tcb-foh-modal-head h3 { margin:0; font-size:20px; color:var(--g); }
+      .tcb-foh-modal-grid { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+      .tcb-foh-modal-full { grid-column:1 / -1; }
+      .tcb-foh-label { display:block; font-size:12px; font-weight:800; margin-bottom:5px; color:var(--ink); }
+      .tcb-foh-modal-actions { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:10px; margin-top:18px; }
+
       @media(max-width:760px) {
         .tcb-foh-card { padding:20px 16px; }
-        .tcb-foh-stats, .tcb-foh-controls { grid-template-columns:1fr; }
+        .tcb-foh-stats, .tcb-foh-controls, .tcb-foh-modal-grid { grid-template-columns:1fr; }
       }
       @media print {
-        .tcb-foh-top-actions, .tcb-foh-controls { display:none !important; }
+        .tcb-foh-top-actions, .tcb-foh-controls, .tcb-foh-modal-bg, .tcb-foh-toast { display:none !important; }
         .tcb-foh-card { border:0; box-shadow:none; padding:0; }
       }
     </style>
@@ -1372,7 +1737,7 @@ function tcb_render_foh_portal() {
           <img src="<?php echo esc_url($logo_url); ?>" alt="The Cycle Bistro">
         <?php endif; ?>
         <h2>FOH Orders Portal</h2>
-        <p>Enter the staff PIN code to view active catering reservations and pickup times.</p>
+        <p>Enter the staff PIN code to view active catering reservations and log counter bookings.</p>
         <form id="tcb-foh-pin-form">
           <input type="password" inputmode="numeric" id="tcb-foh-pin-input" class="tcb-foh-pin-input" placeholder="••••" autocomplete="off" required>
           <button type="submit" class="tcb-foh-btn tcb-foh-btn--primary" id="tcb-foh-unlock-btn">Unlock Orders</button>
@@ -1393,14 +1758,17 @@ function tcb_render_foh_portal() {
             </div>
           </div>
           <div class="tcb-foh-top-actions">
+            <button type="button" class="tcb-foh-btn tcb-foh-btn--accent" id="tcb-foh-open-add">+ Add Counter Order</button>
             <button type="button" class="tcb-foh-btn tcb-foh-btn--ghost" id="tcb-foh-refresh">Refresh</button>
             <button type="button" class="tcb-foh-btn tcb-foh-btn--ghost" onclick="window.print()">Print List</button>
             <button type="button" class="tcb-foh-btn tcb-foh-btn--ghost" id="tcb-foh-logout">Lock</button>
           </div>
         </div>
 
+        <div class="tcb-foh-toast" id="tcb-foh-toast" role="status"></div>
+
         <div class="tcb-foh-stats">
-          <div class="tcb-foh-stat"><span>Confirmed Paid Orders</span><strong id="tcb-stat-orders">0</strong></div>
+          <div class="tcb-foh-stat"><span>Confirmed Orders</span><strong id="tcb-stat-orders">0</strong></div>
           <div class="tcb-foh-stat"><span>Confirmed Total Sets</span><strong id="tcb-stat-sets">0</strong></div>
           <div class="tcb-foh-stat"><span>Showing in List</span><strong id="tcb-stat-visible">0</strong></div>
         </div>
@@ -1411,7 +1779,7 @@ function tcb_render_foh_portal() {
             <option value="">All Pickup Dates</option>
           </select>
           <select id="tcb-foh-status-filter" class="tcb-foh-field">
-            <option value="paid">Paid / Confirmed Only</option>
+            <option value="confirmed">Paid / Confirmed Only</option>
             <option value="all">All Statuses (Incl. Pending)</option>
           </select>
         </div>
@@ -1432,12 +1800,89 @@ function tcb_render_foh_portal() {
           </table>
         </div>
       </div>
+
+      <!-- Modal: Add Over-the-Counter Order -->
+      <div class="tcb-foh-modal-bg" id="tcb-foh-modal" aria-hidden="true">
+        <div class="tcb-foh-modal" role="dialog" aria-labelledby="tcb-foh-modal-title">
+          <div class="tcb-foh-modal-head">
+            <h3 id="tcb-foh-modal-title">Add Over-the-Counter Order</h3>
+            <button type="button" class="tcb-foh-btn tcb-foh-btn--ghost" id="tcb-foh-close-add">Close</button>
+          </div>
+          <form id="tcb-foh-add-form">
+            <div class="tcb-foh-modal-grid">
+              <div>
+                <label class="tcb-foh-label" for="tcb-f-name">Customer Name *</label>
+                <input type="text" id="tcb-f-name" name="customer_name" class="tcb-foh-field" required>
+              </div>
+              <div>
+                <label class="tcb-foh-label" for="tcb-f-phone">Mobile / WhatsApp *</label>
+                <input type="tel" id="tcb-f-phone" name="customer_phone" class="tcb-foh-field" required>
+              </div>
+              <div>
+                <label class="tcb-foh-label" for="tcb-f-email">Email (Optional)</label>
+                <input type="email" id="tcb-f-email" name="customer_email" class="tcb-foh-field" placeholder="guest@example.com">
+              </div>
+              <div>
+                <label class="tcb-foh-label" for="tcb-f-item">Item Name *</label>
+                <input type="text" id="tcb-f-item" name="item_name" class="tcb-foh-field" value="Turkey Takeaway 2026" required>
+              </div>
+              <div>
+                <label class="tcb-foh-label" for="tcb-f-sets">Quantity (Sets) *</label>
+                <input type="number" id="tcb-f-sets" name="sets" class="tcb-foh-field" value="1" min="1" max="50" required>
+              </div>
+              <div>
+                <label class="tcb-foh-label" for="tcb-f-amount">Final Amount (AED) *</label>
+                <input type="number" id="tcb-f-amount" name="amount" class="tcb-foh-field" value="600.00" min="0" step="0.01" required>
+              </div>
+              <div>
+                <label class="tcb-foh-label" for="tcb-f-date">Pickup Date *</label>
+                <input type="date" id="tcb-f-date" name="pickup_date" class="tcb-foh-field" value="2026-12-24" required>
+              </div>
+              <div>
+                <label class="tcb-foh-label" for="tcb-f-time">Pickup Time *</label>
+                <select id="tcb-f-time" name="pickup_time" class="tcb-foh-field" required></select>
+              </div>
+              <div>
+                <label class="tcb-foh-label" for="tcb-f-status">Payment Status *</label>
+                <select id="tcb-f-status" name="status" class="tcb-foh-field" required>
+                  <?php foreach (tcb_get_manual_status_options() as $opt) : ?>
+                    <option value="<?php echo esc_attr($opt); ?>"><?php echo esc_html($opt); ?></option>
+                  <?php endforeach; ?>
+                </select>
+              </div>
+              <div>
+                <label class="tcb-foh-label" for="tcb-f-ref">POS Receipt / Ref (Optional)</label>
+                <input type="text" id="tcb-f-ref" name="pos_ref" class="tcb-foh-field" placeholder="e.g., POS-1042">
+              </div>
+              <div>
+                <label class="tcb-foh-label" for="tcb-f-staff">Staff Name / Initials</label>
+                <input type="text" id="tcb-f-staff" name="staff_name" class="tcb-foh-field" placeholder="Logged by">
+              </div>
+              <div>
+                <label class="tcb-foh-label" for="tcb-f-notes">Allergies / Notes</label>
+                <input type="text" id="tcb-f-notes" name="notes" class="tcb-foh-field" placeholder="Special requests">
+              </div>
+              <div class="tcb-foh-modal-full" style="margin-top:4px;">
+                <label style="font-size:13px; font-weight:700; display:flex; align-items:center; gap:8px; cursor:pointer;">
+                  <input type="checkbox" id="tcb-f-email-toggle" name="send_email" value="yes">
+                  Send confirmation email now (Team + Customer if email entered)
+                </label>
+              </div>
+            </div>
+            <div class="tcb-foh-err" id="tcb-foh-add-err" role="alert"></div>
+            <div class="tcb-foh-modal-actions">
+              <button type="button" class="tcb-foh-btn tcb-foh-btn--ghost" id="tcb-foh-cancel-add">Cancel</button>
+              <button type="submit" class="tcb-foh-btn tcb-foh-btn--accent" id="tcb-foh-save-btn">Save Counter Order</button>
+            </div>
+          </form>
+        </div>
+      </div>
     </div>
 
     <script>
     (function(){
       'use strict';
-      var ajaxUrl   = '<?php echo esc_url(admin_url('admin-ajax.php')); ?>';
+      var ajaxUrl    = '<?php echo esc_url(admin_url('admin-ajax.php')); ?>';
       var storageKey = 'tcb_foh_token_v1';
 
       var lockBox   = document.getElementById('tcb-foh-lock');
@@ -1446,6 +1891,7 @@ function tcb_render_foh_portal() {
       var pinInput  = document.getElementById('tcb-foh-pin-input');
       var unlockBtn = document.getElementById('tcb-foh-unlock-btn');
       var errEl     = document.getElementById('tcb-foh-err');
+      var toastEl   = document.getElementById('tcb-foh-toast');
 
       var tbody     = document.getElementById('tcb-foh-tbody');
       var searchEl  = document.getElementById('tcb-foh-search');
@@ -1457,13 +1903,83 @@ function tcb_render_foh_portal() {
       var statSets    = document.getElementById('tcb-stat-sets');
       var statVisible = document.getElementById('tcb-stat-visible');
 
-      var allOrders = [];
+      var modalEl     = document.getElementById('tcb-foh-modal');
+      var openAddBtn  = document.getElementById('tcb-foh-open-add');
+      var closeAddBtn = document.getElementById('tcb-foh-close-add');
+      var cancelBtn   = document.getElementById('tcb-foh-cancel-add');
+      var addForm     = document.getElementById('tcb-foh-add-form');
+      var saveBtn     = document.getElementById('tcb-foh-save-btn');
+      var addErrEl    = document.getElementById('tcb-foh-add-err');
+      var fSets       = document.getElementById('tcb-f-sets');
+      var fAmount     = document.getElementById('tcb-f-amount');
+      var fDate       = document.getElementById('tcb-f-date');
+      var fTime       = document.getElementById('tcb-f-time');
+
+      var allOrders   = [];
+      var writeNonce  = '';
+      var fAmtEdited  = false;
 
       function esc(str) {
         return String(str || '').replace(/[&<>"']/g, function(m) {
           return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m];
         });
       }
+
+      function showToast(msg) {
+        if (!toastEl) return;
+        toastEl.textContent = msg;
+        toastEl.style.display = 'block';
+        setTimeout(function(){ toastEl.style.display = 'none'; }, 6000);
+      }
+
+      function populateModalTimes(dateStr) {
+        var prev = fTime.value;
+        var parts = (dateStr || '').split('-');
+        var month = parts.length === 3 ? parseInt(parts[1], 10) : 0;
+        var day   = parts.length === 3 ? parseInt(parts[2], 10) : 0;
+        var endHour = (month === 12 && (day === 24 || day === 25)) ? 15 : 19;
+
+        fTime.innerHTML = '';
+        for (var h = 11; h <= endHour; h++) {
+          var dispH = h > 12 ? h - 12 : h;
+          var ampm  = h >= 12 ? 'PM' : 'AM';
+          var opt   = document.createElement('option');
+          opt.value = h + ':00';
+          opt.textContent = dispH + ':00 ' + ampm;
+          fTime.appendChild(opt);
+        }
+        if (prev && fTime.querySelector('option[value="' + prev + '"]')) {
+          fTime.value = prev;
+        }
+      }
+
+      function openModal() {
+        addErrEl.textContent = '';
+        fAmtEdited = false;
+        populateModalTimes(fDate.value);
+        modalEl.classList.add('is-open');
+        modalEl.setAttribute('aria-hidden', 'false');
+      }
+
+      function closeModal() {
+        modalEl.classList.remove('is-open');
+        modalEl.setAttribute('aria-hidden', 'true');
+      }
+
+      fDate.addEventListener('change', function(){ populateModalTimes(this.value); });
+      fAmount.addEventListener('input', function(){ fAmtEdited = true; });
+      fSets.addEventListener('input', function(){
+        if (!fAmtEdited) {
+          var q = parseInt(this.value, 10) || 0;
+          fAmount.value = (q * 600).toFixed(2);
+        }
+      });
+
+      openAddBtn.addEventListener('click', openModal);
+      closeAddBtn.addEventListener('click', closeModal);
+      cancelBtn.addEventListener('click', closeModal);
+      modalEl.addEventListener('click', function(e){ if (e.target === modalEl) closeModal(); });
+      document.addEventListener('keydown', function(e){ if (e.key === 'Escape' && modalEl.classList.contains('is-open')) closeModal(); });
 
       function populateDateFilter() {
         var current = dateEl.value;
@@ -1492,22 +2008,22 @@ function tcb_render_foh_portal() {
         var dFilter = dateEl.value;
         var sFilter = statusEl.value;
 
-        var paidOrders = 0;
-        var paidSets = 0;
+        var confirmedOrders = 0;
+        var confirmedSets = 0;
         allOrders.forEach(function(o){
-          if (o.is_paid) {
-            paidOrders++;
-            paidSets += parseInt(o.sets, 10) || 0;
+          if (o.is_confirmed) {
+            confirmedOrders++;
+            confirmedSets += parseInt(o.sets, 10) || 0;
           }
         });
-        statOrders.textContent = paidOrders;
-        statSets.textContent = paidSets;
+        statOrders.textContent = confirmedOrders;
+        statSets.textContent = confirmedSets;
 
         var filtered = allOrders.filter(function(o){
-          if (sFilter === 'paid' && !o.is_paid) return false;
+          if (sFilter === 'confirmed' && !o.is_confirmed) return false;
           if (dFilter && o.pickup_raw !== dFilter) return false;
           if (q) {
-            var hay = (o.order_ref + ' ' + o.customer_name + ' ' + o.customer_phone + ' ' + o.customer_email + ' ' + o.notes + ' ' + o.item_name).toLowerCase();
+            var hay = (o.order_ref + ' ' + o.order_source + ' ' + o.customer_name + ' ' + o.customer_phone + ' ' + o.customer_email + ' ' + o.notes + ' ' + o.item_name).toLowerCase();
             if (hay.indexOf(q) === -1) return false;
           }
           return true;
@@ -1521,15 +2037,19 @@ function tcb_render_foh_portal() {
         }
 
         tbody.innerHTML = filtered.map(function(o){
-          var badgeClass = o.is_paid ? 'tcb-badge--paid' : (o.status.indexOf('Pending') !== -1 ? 'tcb-badge--pending' : 'tcb-badge--failed');
+          var badgeClass = o.is_paid
+            ? 'tcb-badge--paid'
+            : (o.is_confirmed ? 'tcb-badge--confirmed' : (o.status.indexOf('Pending') !== -1 ? 'tcb-badge--pending' : 'tcb-badge--failed'));
           var noteHtml = o.notes ? '<div class="tcb-note-box"><strong>Note:</strong> ' + esc(o.notes) + '</div>' : '';
           var phoneClean = o.customer_phone.replace(/[^+\d]/g, '');
           var phoneLink = phoneClean ? '<a href="tel:' + esc(phoneClean) + '" style="color:#176b3b;font-weight:700;text-decoration:none;">' + esc(o.customer_phone) + '</a>' : esc(o.customer_phone);
+          var emailLine = o.customer_email ? '<br><small style="color:#5d655d;">' + esc(o.customer_email) + '</small>' : '';
+          var sourceTag = (o.order_source && o.order_source.indexOf('Manual') !== -1) ? '<br><span class="tcb-source-tag">' + esc(o.order_source) + '</span>' : '';
 
           return '<tr>' +
             '<td><strong style="color:#176b3b;font-size:15px;">' + esc(o.pickup_date) + '</strong><br><span style="font-weight:700;">' + esc(o.pickup_time) + '</span></td>' +
-            '<td><strong>' + esc(o.order_ref) + '</strong><br><span style="color:#5d655d;">' + esc(o.item_name) + '</span><br><small style="color:#888;">Placed: ' + esc(o.order_date) + '</small></td>' +
-            '<td><strong>' + esc(o.customer_name) + '</strong><br>' + phoneLink + '<br><small style="color:#5d655d;">' + esc(o.customer_email) + '</small>' + noteHtml + '</td>' +
+            '<td><strong>' + esc(o.order_ref) + '</strong>' + sourceTag + '<br><span style="color:#5d655d;">' + esc(o.item_name) + '</span><br><small style="color:#888;">Placed: ' + esc(o.order_date) + '</small></td>' +
+            '<td><strong>' + esc(o.customer_name) + '</strong><br>' + phoneLink + emailLine + noteHtml + '</td>' +
             '<td><strong style="font-size:17px;">' + esc(o.sets) + '</strong></td>' +
             '<td><strong>AED ' + esc(o.amount) + '</strong>' + (o.promo_code ? '<br><small style="color:#176b3b;">Code: ' + esc(o.promo_code) + '</small>' : '') + '</td>' +
             '<td><span class="tcb-badge ' + badgeClass + '">' + esc(o.status) + '</span></td>' +
@@ -1557,6 +2077,7 @@ function tcb_render_foh_portal() {
 
             if (res.success) {
               sessionStorage.setItem(storageKey, res.data.token);
+              writeNonce = res.data.write_nonce || '';
               allOrders = res.data.orders || [];
               syncedEl.textContent = 'Last synced: ' + res.data.synced;
               lockBox.style.display = 'none';
@@ -1565,6 +2086,7 @@ function tcb_render_foh_portal() {
               renderOrders();
             } else {
               sessionStorage.removeItem(storageKey);
+              writeNonce = '';
               lockBox.style.display = 'block';
               appBox.style.display = 'none';
               if (!isAuto) errEl.textContent = res.data || 'Incorrect PIN.';
@@ -1576,6 +2098,53 @@ function tcb_render_foh_portal() {
             if (!isAuto) errEl.textContent = 'Connection error. Please try again.';
           });
       }
+
+      addForm.addEventListener('submit', function(e){
+        e.preventDefault();
+        if (!addForm.checkValidity()) { addForm.reportValidity(); return; }
+
+        var tok = sessionStorage.getItem(storageKey);
+        if (!tok) {
+          closeModal();
+          lockBox.style.display = 'block';
+          appBox.style.display = 'none';
+          return;
+        }
+
+        saveBtn.textContent = 'Saving...';
+        saveBtn.disabled = true;
+        addErrEl.textContent = '';
+
+        var fd = new FormData(addForm);
+        fd.append('action', 'tcb_foh_add_order');
+        fd.append('token', tok);
+        fd.append('write_nonce', writeNonce);
+
+        fetch(ajaxUrl, { method: 'POST', body: fd })
+          .then(function(r){ return r.json(); })
+          .then(function(res){
+            saveBtn.textContent = 'Save Counter Order';
+            saveBtn.disabled = false;
+
+            if (res.success) {
+              addForm.reset();
+              document.getElementById('tcb-f-item').value = 'Turkey Takeaway 2026';
+              document.getElementById('tcb-f-sets').value = '1';
+              document.getElementById('tcb-f-amount').value = '600.00';
+              document.getElementById('tcb-f-date').value = '2026-12-24';
+              closeModal();
+              showToast(res.data.message || 'Counter order added.');
+              fetchOrders({ token: tok }, true);
+            } else {
+              addErrEl.textContent = res.data || 'Could not save order.';
+            }
+          })
+          .catch(function(){
+            saveBtn.textContent = 'Save Counter Order';
+            saveBtn.disabled = false;
+            addErrEl.textContent = 'Connection error. Please try again.';
+          });
+      });
 
       pinForm.addEventListener('submit', function(e){
         e.preventDefault();
@@ -1591,8 +2160,10 @@ function tcb_render_foh_portal() {
 
       document.getElementById('tcb-foh-logout').addEventListener('click', function(){
         sessionStorage.removeItem(storageKey);
+        writeNonce = '';
         pinInput.value = '';
         errEl.textContent = '';
+        closeModal();
         appBox.style.display = 'none';
         lockBox.style.display = 'block';
       });
