@@ -2877,7 +2877,7 @@ function tcb_render_foh_portal() {
               <img src="<?php echo esc_url($logo_url); ?>" alt="The Cycle Bistro">
             <?php endif; ?>
             <div>
-              <h2>FOH Pickup Schedule</h2>
+              <h2>Turkey Pickup Schedule</h2>
               <small id="tcb-foh-synced">Live Orders</small>
             </div>
           </div>
