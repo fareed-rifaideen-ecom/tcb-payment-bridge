@@ -343,7 +343,7 @@ function tcb_render_order_dashboard() {
     if (!in_array($status_filter, $allowed_filters, true)) {
         $status_filter = '';
     }
-    $sort_by = ( isset($_GET['sort']) && $_GET['sort'] === 'placed' ) ? 'placed' : 'pickup';
+    $sort_by = ( isset($_GET['sort']) && $_GET['sort'] === 'pickup' ) ? 'pickup' : 'placed';
 
     $trash_count      = (int) $wpdb->get_var("SELECT COUNT(*) FROM $table_name WHERE is_trashed = 1");
     $confirmed_lookup = tcb_get_confirmed_contact_sets();
@@ -384,7 +384,7 @@ function tcb_render_order_dashboard() {
     $base_url = admin_url('admin.php?page=tcb-turkey-orders');
     $tile_url = function($key) use ($base_url, $view, $status_filter, $sort_by) {
         $args = array();
-        if ($sort_by === 'placed') { $args['sort'] = 'placed'; }
+        if ($sort_by === 'pickup') { $args['sort'] = 'pickup'; }
         if (!($view === 'all' && $status_filter === $key)) {
             $args['status'] = $key;
         }
@@ -687,8 +687,8 @@ function tcb_render_order_dashboard() {
             </ul>
             <div class="tcb-adm-sort">
                 <span>Sort:</span>
-                <a href="<?php echo esc_url($sort_pickup_url); ?>" class="<?php echo ($sort_by === 'pickup') ? 'is-current' : ''; ?>">Pickup Time</a>
                 <a href="<?php echo esc_url($sort_placed_url); ?>" class="<?php echo ($sort_by === 'placed') ? 'is-current' : ''; ?>">Newest Placed</a>
+                <a href="<?php echo esc_url($sort_pickup_url); ?>" class="<?php echo ($sort_by === 'pickup') ? 'is-current' : ''; ?>">Pickup Time</a>
             </div>
         </div>
 
@@ -895,6 +895,21 @@ function tcb_render_order_dashboard() {
             toggleBtn.addEventListener('click', function(){
                 wrap.style.display = (wrap.style.display === 'none') ? 'block' : 'none';
             });
+        }
+        if (closeBtn && wrap) {
+            closeBtn.addEventListener('click', function(){ wrap.style.display = 'none'; });
+        }
+
+        function syncRowCheckboxes(orderId, isPrepared, isPickedUp) {
+            document.querySelectorAll('.tcb-adm-fulfill-cb[data-order-id="' + orderId + '"]').forEach(function(cb){
+                var f = cb.getAttribute('data-field');
+                if (f === 'prepared')  { cb.checked = !!isPrepared; }
+                if (f === 'picked_up') { cb.checked = !!isPickedUp; }
+                var lbl = cb.closest('.tcb-fulfill-lbl');
+                if (lbl) lbl.classList.toggle('is-done', cb.checked);
+            });
+        }
+
         function showAdminNotice(msg, isError) {
             var existing = document.getElementById('tcb-adm-live-notice');
             if (existing) existing.remove();
@@ -2877,7 +2892,7 @@ function tcb_render_foh_portal() {
               <img src="<?php echo esc_url($logo_url); ?>" alt="The Cycle Bistro">
             <?php endif; ?>
             <div>
-              <h2>Turkey Pickup Schedule</h2>
+              <h2>FOH Pickup Schedule</h2>
               <small id="tcb-foh-synced">Live Orders</small>
             </div>
           </div>
@@ -2942,8 +2957,8 @@ function tcb_render_foh_portal() {
             <option value="all">All Statuses</option>
           </select>
           <select id="tcb-foh-sort" class="tcb-foh-field">
+            <option value="placed" selected>Sort: Newest Placed</option>
             <option value="pickup">Sort: Pickup Time</option>
-            <option value="placed">Sort: Newest Placed</option>
           </select>
         </div>
 
@@ -3521,7 +3536,7 @@ function tcb_render_foh_portal() {
         var q       = (searchEl.value || '').toLowerCase().trim();
         var dFilter = dateEl.value;
         var sFilter = statusEl.value;
-        var sortBy  = sortEl ? sortEl.value : 'pickup';
+        var sortBy  = sortEl ? sortEl.value : 'placed';
 
         var confirmedOrders = 0, confirmedSets = 0;
         var pendingOrders   = 0;
@@ -3584,7 +3599,7 @@ function tcb_render_foh_portal() {
           return true;
         });
 
-        // Sort: Chronological Pickup Schedule (default) or Newest Placed
+        // Sort: Newest Placed (default) or Chronological Pickup Schedule
         filtered.sort(function(a, b){
           if (sortBy === 'placed') {
             return String(b.order_sort || '').localeCompare(String(a.order_sort || ''));
