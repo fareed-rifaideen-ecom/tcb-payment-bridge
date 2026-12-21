@@ -2,14 +2,14 @@
 /*
 Plugin Name: TCB Custom Checkout Bridge
 Plugin URI: https://github.com/fareed-rifaideen-ecom/tcb-payment-bridge
-Description: Custom checkout bridge with dynamic pricing, CSV exports, Trash/Restore, manual counter entry, interactive order detail cards, resolved-pending filtering, clickable summary tiles, branded HTML emails, mobile-optimized PIN-protected FOH portal, and deadline enforcement.
-Version: 6.6
+Description: Custom checkout bridge with dynamic pricing, CSV exports, Trash/Restore, manual counter entry, Option A optimized order tables, interactive detail cards, Prepared & Picked Up tracking, channel & fulfillment tile toggles, branded HTML emails, mobile-optimized PIN-protected FOH portal, and deadline enforcement.
+Version: 6.7
 Author: Fareed M Rifaideen
 */
 
 if ( ! defined( 'ABSPATH' ) ) { exit; }
 
-define( 'TCB_BRIDGE_DB_VERSION', '6.4' );
+define( 'TCB_BRIDGE_DB_VERSION', '6.7' );
 
 // ==========================================
 // 1. DATABASE SETUP & AUTO-MIGRATION
@@ -45,6 +45,10 @@ function tcb_create_local_transaction_table() {
         ngenius_ref varchar(100) DEFAULT '' NOT NULL,
         status varchar(50) DEFAULT 'Pending' NOT NULL,
         order_source varchar(50) DEFAULT 'Online' NOT NULL,
+        is_prepared tinyint(1) DEFAULT 0 NOT NULL,
+        prepared_at datetime DEFAULT NULL,
+        is_picked_up tinyint(1) DEFAULT 0 NOT NULL,
+        picked_up_at datetime DEFAULT NULL,
         is_trashed tinyint(1) DEFAULT 0 NOT NULL,
         order_date datetime DEFAULT CURRENT_TIMESTAMP NOT NULL,
         PRIMARY KEY  (id)
@@ -54,7 +58,7 @@ function tcb_create_local_transaction_table() {
 }
 
 // ==========================================
-// 1B. PENDING DEDUPLICATION HELPERS
+// 1B. STATUS, CHANNEL & FULFILLMENT HELPERS
 // ==========================================
 function tcb_normalize_phone_key($phone) {
     $digits = preg_replace('/\D+/', '', (string) $phone);
@@ -119,6 +123,167 @@ function tcb_classify_order_status($status, $email, $phone, $confirmed_lookup) {
     );
 }
 
+function tcb_is_pos_order($order_source) {
+    return (stripos((string) $order_source, 'Manual') !== false);
+}
+
+function tcb_format_compact_status($raw_status, $is_resolved_pending = false) {
+    if ($is_resolved_pending) {
+        return 'Completed Later';
+    }
+    $s = trim((string) $raw_status);
+    $low = strtolower($s);
+    if (strpos($low, 'counter card') !== false)   { return 'Paid · Card'; }
+    if (strpos($low, 'counter cash') !== false)   { return 'Paid · Cash'; }
+    if (strpos($low, 'bank transfer') !== false)  { return 'Paid · Bank'; }
+    if (strpos($low, 'vip') !== false)            { return 'Paid · VIP'; }
+    if (strpos($low, 'pay on pickup') !== false)  { return 'Pay on Pickup'; }
+    if (strpos($low, 'paid') === 0)               { return 'Paid'; }
+    if (strpos($low, 'confirmed') === 0)          { return 'Confirmed'; }
+    if (strpos($low, 'pending') === 0)            { return 'Pending'; }
+    if (strpos($low, 'failed') === 0)             { return 'Declined'; }
+    return $s;
+}
+
+function tcb_format_timestamp_display($mysql_dt) {
+    if (empty($mysql_dt) || $mysql_dt === '0000-00-00 00:00:00') {
+        return '';
+    }
+    $ts = strtotime($mysql_dt);
+    return ($ts !== false) ? date('M j · g:i A', $ts) : '';
+}
+
+function tcb_get_dashboard_summary_metrics() {
+    global $wpdb;
+    $table_name       = $wpdb->prefix . 'tcb_transactions';
+    $confirmed_lookup = tcb_get_confirmed_contact_sets();
+    $rows             = $wpdb->get_results("SELECT status, order_source, sets, customer_email, customer_phone, is_prepared, is_picked_up FROM $table_name WHERE is_trashed = 0", ARRAY_A);
+
+    $metrics = array(
+        'active_orders'    => count($rows),
+        'confirmed_orders' => 0,
+        'confirmed_sets'   => 0,
+        'pending_orders'   => 0,
+        'online_orders'    => 0,
+        'online_sets'      => 0,
+        'pos_orders'       => 0,
+        'pos_sets'         => 0,
+        'prepared_orders'  => 0,
+        'prepared_sets'    => 0,
+        'picked_up_orders' => 0,
+        'picked_up_sets'   => 0,
+    );
+
+    foreach ($rows as $r) {
+        $cls  = tcb_classify_order_status($r['status'], $r['customer_email'], $r['customer_phone'], $confirmed_lookup);
+        $sets = (int) $r['sets'];
+        if ($cls['is_confirmed']) {
+            $metrics['confirmed_orders']++;
+            $metrics['confirmed_sets'] += $sets;
+
+            if (tcb_is_pos_order($r['order_source'])) {
+                $metrics['pos_orders']++;
+                $metrics['pos_sets'] += $sets;
+            } else {
+                $metrics['online_orders']++;
+                $metrics['online_sets'] += $sets;
+            }
+
+            if ((int) $r['is_prepared'] === 1) {
+                $metrics['prepared_orders']++;
+                $metrics['prepared_sets'] += $sets;
+            }
+            if ((int) $r['is_picked_up'] === 1) {
+                $metrics['picked_up_orders']++;
+                $metrics['picked_up_sets'] += $sets;
+            }
+        } elseif ($cls['is_pending']) {
+            $metrics['pending_orders']++;
+        }
+    }
+
+    return $metrics;
+}
+
+function tcb_update_order_fulfillment($order_id, $field, $state) {
+    global $wpdb;
+    $table_name = $wpdb->prefix . 'tcb_transactions';
+    $order_id   = intval($order_id);
+    $state      = $state ? 1 : 0;
+
+    if ($order_id < 1 || !in_array($field, array('prepared', 'picked_up'), true)) {
+        return new WP_Error('invalid_params', 'Invalid fulfillment update request.');
+    }
+
+    $row = $wpdb->get_row($wpdb->prepare("SELECT * FROM $table_name WHERE id = %d AND is_trashed = 0", $order_id), ARRAY_A);
+    if (!$row) {
+        return new WP_Error('not_found', 'Order not found.');
+    }
+
+    $is_confirmed = (stripos($row['status'], 'Paid') !== false || stripos($row['status'], 'Confirmed') !== false);
+    if (!$is_confirmed) {
+        return new WP_Error('not_confirmed', 'Only confirmed orders can be marked Prepared or Picked Up.');
+    }
+
+    $now = current_time('mysql');
+
+    $is_prepared  = (int) $row['is_prepared'];
+    $prepared_at  = !empty($row['prepared_at']) ? $row['prepared_at'] : null;
+    $is_picked_up = (int) $row['is_picked_up'];
+    $picked_up_at = !empty($row['picked_up_at']) ? $row['picked_up_at'] : null;
+
+    if ($field === 'prepared') {
+        $is_prepared = $state;
+        if ($state === 1) {
+            if (empty($prepared_at)) { $prepared_at = $now; }
+        } else {
+            // Unchecking Prepared also clears Picked Up
+            $prepared_at  = null;
+            $is_picked_up = 0;
+            $picked_up_at = null;
+        }
+    } else {
+        $is_picked_up = $state;
+        if ($state === 1) {
+            $picked_up_at = $now;
+            // Marking Picked Up automatically marks Prepared
+            if ($is_prepared !== 1) {
+                $is_prepared = 1;
+                if (empty($prepared_at)) { $prepared_at = $now; }
+            }
+        } else {
+            $picked_up_at = null;
+        }
+    }
+
+    $updated = $wpdb->update(
+        $table_name,
+        array(
+            'is_prepared'  => $is_prepared,
+            'prepared_at'  => $prepared_at,
+            'is_picked_up' => $is_picked_up,
+            'picked_up_at' => $picked_up_at,
+        ),
+        array('id' => $order_id),
+        array('%d', '%s', '%d', '%s'),
+        array('%d')
+    );
+
+    if ($updated === false) {
+        return new WP_Error('db_error', 'Database error updating fulfillment status.');
+    }
+
+    return array(
+        'id'                  => $order_id,
+        'order_ref'           => $row['order_ref'],
+        'is_prepared'         => $is_prepared === 1,
+        'prepared_at_display' => tcb_format_timestamp_display($prepared_at),
+        'is_picked_up'        => $is_picked_up === 1,
+        'picked_up_at_display'=> tcb_format_timestamp_display($picked_up_at),
+        'metrics'             => tcb_get_dashboard_summary_metrics(),
+    );
+}
+
 // ==========================================
 // 2. ADMIN MENUS, ASSETS & ORDER DASHBOARD
 // ==========================================
@@ -146,117 +311,206 @@ function tcb_get_manual_status_options() {
     );
 }
 
+add_action('wp_ajax_tcb_admin_toggle_fulfillment', 'tcb_ajax_admin_toggle_fulfillment');
+
+function tcb_ajax_admin_toggle_fulfillment() {
+    if (!current_user_can('manage_options')) {
+        wp_send_json_error('Unauthorized.');
+    }
+    if (!check_ajax_referer('tcb_admin_fulfillment_action', 'nonce', false)) {
+        wp_send_json_error('Security check failed. Please reload the page.');
+    }
+
+    $order_id = isset($_POST['order_id']) ? intval($_POST['order_id']) : 0;
+    $field    = isset($_POST['field']) ? sanitize_key($_POST['field']) : '';
+    $state    = (isset($_POST['state']) && $_POST['state'] === '1') ? 1 : 0;
+
+    $result = tcb_update_order_fulfillment($order_id, $field, $state);
+    if (is_wp_error($result)) {
+        wp_send_json_error($result->get_error_message());
+    }
+
+    wp_send_json_success($result);
+}
+
 function tcb_render_order_dashboard() {
     global $wpdb;
     $table_name = $wpdb->prefix . 'tcb_transactions';
 
     $view = ( isset($_GET['view']) && $_GET['view'] === 'trash' ) ? 'trash' : 'all';
-    $status_filter = isset($_GET['status']) ? sanitize_key($_GET['status']) : '';
-    if (!in_array($status_filter, array('confirmed', 'pending'), true)) {
+    $allowed_filters = array('confirmed', 'pending', 'online', 'pos', 'prepared', 'picked_up');
+    $status_filter   = isset($_GET['status']) ? sanitize_key($_GET['status']) : '';
+    if (!in_array($status_filter, $allowed_filters, true)) {
         $status_filter = '';
     }
+    $sort_by = ( isset($_GET['sort']) && $_GET['sort'] === 'placed' ) ? 'placed' : 'pickup';
 
-    $active_count = (int) $wpdb->get_var("SELECT COUNT(*) FROM $table_name WHERE is_trashed = 0");
-    $trash_count  = (int) $wpdb->get_var("SELECT COUNT(*) FROM $table_name WHERE is_trashed = 1");
-
-    $confirmed_stats        = $wpdb->get_row("SELECT COUNT(*) AS cnt, COALESCE(SUM(sets), 0) AS total_sets FROM $table_name WHERE is_trashed = 0 AND (status LIKE 'Paid%' OR status LIKE 'Confirmed%')");
-    $confirmed_orders_count = $confirmed_stats ? (int) $confirmed_stats->cnt : 0;
-    $confirmed_sets_count   = $confirmed_stats ? (int) $confirmed_stats->total_sets : 0;
-
+    $trash_count      = (int) $wpdb->get_var("SELECT COUNT(*) FROM $table_name WHERE is_trashed = 1");
     $confirmed_lookup = tcb_get_confirmed_contact_sets();
+    $metrics          = tcb_get_dashboard_summary_metrics();
 
-    // Compute true unresolved pending rows (excluding guests who already have a Paid/Confirmed order)
-    $raw_pending_rows = $wpdb->get_results("SELECT * FROM $table_name WHERE is_trashed = 0 AND status LIKE 'Pending%' ORDER BY order_date DESC");
-    $unresolved_pending_rows = array();
-    foreach ($raw_pending_rows as $p_row) {
-        $cls = tcb_classify_order_status($p_row->status, $p_row->customer_email, $p_row->customer_phone, $confirmed_lookup);
-        if ($cls['is_pending']) {
-            $unresolved_pending_rows[] = $p_row;
+    $raw_rows = ($view === 'trash')
+        ? $wpdb->get_results("SELECT * FROM $table_name WHERE is_trashed = 1 ORDER BY order_date DESC LIMIT 250")
+        : $wpdb->get_results("SELECT * FROM $table_name WHERE is_trashed = 0 ORDER BY order_date DESC LIMIT 300");
+
+    $filtered_rows = array();
+    foreach ($raw_rows as $row) {
+        $cls = tcb_classify_order_status($row->status, $row->customer_email, $row->customer_phone, $confirmed_lookup);
+        $is_pos = tcb_is_pos_order($row->order_source);
+
+        if ($view === 'all' && $status_filter !== '') {
+            if ($status_filter === 'confirmed' && !$cls['is_confirmed']) { continue; }
+            if ($status_filter === 'pending' && !$cls['is_pending'])     { continue; }
+            if ($status_filter === 'online' && (!$cls['is_confirmed'] || $is_pos)) { continue; }
+            if ($status_filter === 'pos' && (!$cls['is_confirmed'] || !$is_pos))   { continue; }
+            if ($status_filter === 'prepared' && (!$cls['is_confirmed'] || (int) $row->is_prepared !== 1))   { continue; }
+            if ($status_filter === 'picked_up' && (!$cls['is_confirmed'] || (int) $row->is_picked_up !== 1)) { continue; }
         }
-    }
-    $pending_orders_count = count($unresolved_pending_rows);
-
-    if ($view === 'trash') {
-        $results = $wpdb->get_results("SELECT * FROM $table_name WHERE is_trashed = 1 ORDER BY order_date DESC LIMIT 250");
-    } elseif ($status_filter === 'confirmed') {
-        $results = $wpdb->get_results("SELECT * FROM $table_name WHERE is_trashed = 0 AND (status LIKE 'Paid%' OR status LIKE 'Confirmed%') ORDER BY order_date DESC LIMIT 250");
-    } elseif ($status_filter === 'pending') {
-        $results = array_slice($unresolved_pending_rows, 0, 250);
-    } else {
-        $results = $wpdb->get_results("SELECT * FROM $table_name WHERE is_trashed = 0 ORDER BY order_date DESC LIMIT 250");
+        $filtered_rows[] = $row;
     }
 
-    $base_url      = admin_url('admin.php?page=tcb-turkey-orders');
-    $confirmed_url = ($view === 'all' && $status_filter === 'confirmed') ? $base_url : add_query_arg('status', 'confirmed', $base_url);
-    $pending_url   = ($view === 'all' && $status_filter === 'pending') ? $base_url : add_query_arg('status', 'pending', $base_url);
-    $export_url    = wp_nonce_url(admin_url('admin.php?action=tcb_export_csv'), 'tcb_export_csv_action');
+    if ($sort_by === 'pickup') {
+        usort($filtered_rows, function($a, $b) {
+            $sa = tcb_parse_pickup_schedule($a->preferred_date);
+            $sb = tcb_parse_pickup_schedule($b->preferred_date);
+            $cmp = strcmp($sa['sort_key'], $sb['sort_key']);
+            if ($cmp !== 0) { return $cmp; }
+            return strcmp($b->order_date, $a->order_date);
+        });
+    }
+
+    $results = array_slice($filtered_rows, 0, 250);
+
+    $base_url = admin_url('admin.php?page=tcb-turkey-orders');
+    $tile_url = function($key) use ($base_url, $view, $status_filter, $sort_by) {
+        $args = array();
+        if ($sort_by === 'placed') { $args['sort'] = 'placed'; }
+        if (!($view === 'all' && $status_filter === $key)) {
+            $args['status'] = $key;
+        }
+        return empty($args) ? $base_url : add_query_arg($args, $base_url);
+    };
+
+    $sort_pickup_url = add_query_arg(array_filter(array('view' => ($view === 'trash' ? 'trash' : null), 'status' => ($status_filter ?: null), 'sort' => 'pickup')), $base_url);
+    $sort_placed_url = add_query_arg(array_filter(array('view' => ($view === 'trash' ? 'trash' : null), 'status' => ($status_filter ?: null), 'sort' => 'placed')), $base_url);
+    $export_url      = wp_nonce_url(admin_url('admin.php?action=tcb_export_csv'), 'tcb_export_csv_action');
+    $fulfill_nonce   = wp_create_nonce('tcb_admin_fulfillment_action');
 
     $admin_orders_map = array();
     foreach ($results as $row) {
-        $schedule = tcb_parse_pickup_schedule($row->preferred_date);
-        $cls      = tcb_classify_order_status($row->status, $row->customer_email, $row->customer_phone, $confirmed_lookup);
+        $schedule       = tcb_parse_pickup_schedule($row->preferred_date);
+        $cls            = tcb_classify_order_status($row->status, $row->customer_email, $row->customer_phone, $confirmed_lookup);
         $display_status = $cls['is_resolved_pending'] ? 'Pending (Completed Later)' : $row->status;
 
         $admin_orders_map[(int) $row->id] = array(
-            'id'                  => (int) $row->id,
-            'order_ref'           => $row->order_ref,
-            'order_source'        => !empty($row->order_source) ? $row->order_source : 'Online',
-            'item_name'           => $row->item_name,
-            'customer_name'       => $row->customer_name,
-            'customer_email'      => $row->customer_email,
-            'customer_phone'      => $row->customer_phone,
-            'pickup_date'         => $schedule['date'],
-            'pickup_time'         => $schedule['time'],
-            'sets'                => (int) $row->sets,
-            'promo_code'          => $row->promo_code,
-            'discount_amount'     => number_format((float) $row->discount_amount, 2),
-            'discount_raw'        => (float) $row->discount_amount,
-            'amount'              => number_format((float) $row->amount, 2),
-            'ngenius_ref'         => $row->ngenius_ref,
-            'status'              => $display_status,
-            'is_resolved_pending' => $cls['is_resolved_pending'],
-            'notes'               => (string) $row->notes,
-            'order_date'          => date('M j, Y · g:i A', strtotime($row->order_date)),
+            'id'                   => (int) $row->id,
+            'order_ref'            => $row->order_ref,
+            'order_source'         => !empty($row->order_source) ? $row->order_source : 'Online',
+            'item_name'            => $row->item_name,
+            'customer_name'        => $row->customer_name,
+            'customer_email'       => $row->customer_email,
+            'customer_phone'       => $row->customer_phone,
+            'pickup_date'          => $schedule['date'],
+            'pickup_short_date'    => $schedule['short_date'],
+            'pickup_time'          => $schedule['time'],
+            'sets'                 => (int) $row->sets,
+            'promo_code'           => $row->promo_code,
+            'discount_amount'      => number_format((float) $row->discount_amount, 2),
+            'discount_raw'         => (float) $row->discount_amount,
+            'amount'               => number_format((float) $row->amount, 2),
+            'ngenius_ref'          => $row->ngenius_ref,
+            'status'               => $display_status,
+            'compact_status'       => tcb_format_compact_status($row->status, $cls['is_resolved_pending']),
+            'is_confirmed'         => $cls['is_confirmed'],
+            'is_resolved_pending'  => $cls['is_resolved_pending'],
+            'is_prepared'          => (int) $row->is_prepared === 1,
+            'prepared_at_display'  => tcb_format_timestamp_display($row->prepared_at),
+            'is_picked_up'         => (int) $row->is_picked_up === 1,
+            'picked_up_at_display' => tcb_format_timestamp_display($row->picked_up_at),
+            'notes'                => (string) $row->notes,
+            'order_date'           => date('M j, Y · g:i A', strtotime($row->order_date)),
         );
     }
     ?>
     <style>
-      .tcb-adm-tiles { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:14px; margin:16px 0 14px; max-width:980px; }
-      .tcb-adm-tile { display:block; text-decoration:none; border-radius:12px; padding:16px 18px; border:2px solid transparent; transition:transform .15s ease, box-shadow .15s ease, border-color .15s ease, background-color .15s ease; }
+      .tcb-adm-tiles { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:12px; margin:16px 0 14px; max-width:1080px; }
+      .tcb-adm-tile { display:block; text-decoration:none; border-radius:12px; padding:14px 16px; border:2px solid transparent; transition:transform .15s ease, box-shadow .15s ease, border-color .15s ease, background-color .15s ease; }
       .tcb-adm-tile:hover { transform:translateY(-2px); }
       .tcb-adm-tile:focus { outline:none; }
-      .tcb-adm-tile--green { background:#edf7df; border-color:#cbe3b8; }
-      .tcb-adm-tile--green:hover { background:#e1f2cc; border-color:#176b3b; }
-      .tcb-adm-tile--green .tcb-adm-tile__label { color:#176b3b; }
-      .tcb-adm-tile--amber { background:#fffbeb; border-color:#f3d285; }
-      .tcb-adm-tile--amber:hover { background:#fef3c7; border-color:#b45309; }
-      .tcb-adm-tile--amber .tcb-adm-tile__label { color:#b45309; }
-      .tcb-adm-tile--green.is-active { background:#e6f5d5; border-color:#176b3b; box-shadow:0 0 0 3px rgba(23,107,59,.15); }
-      .tcb-adm-tile--amber.is-active { background:#fef3c7; border-color:#b45309; box-shadow:0 0 0 3px rgba(180,83,9,.16); }
+      .tcb-adm-tile--green  { background:#edf7df; border-color:#cbe3b8; }
+      .tcb-adm-tile--green:hover  { background:#e1f2cc; border-color:#176b3b; }
+      .tcb-adm-tile--green .tcb-adm-tile__label  { color:#176b3b; }
+      .tcb-adm-tile--green.is-active  { background:#e5f5d3; border-color:#176b3b; box-shadow:0 0 0 3px rgba(23,107,59,.15); }
+
+      .tcb-adm-tile--amber  { background:#fffbeb; border-color:#f3d285; }
+      .tcb-adm-tile--amber:hover  { background:#fef3c7; border-color:#b45309; }
+      .tcb-adm-tile--amber .tcb-adm-tile__label  { color:#b45309; }
+      .tcb-adm-tile--amber.is-active  { background:#fef3c7; border-color:#b45309; box-shadow:0 0 0 3px rgba(180,83,9,.16); }
+
+      .tcb-adm-tile--teal   { background:#f0fdfa; border-color:#99f6e4; }
+      .tcb-adm-tile--teal:hover   { background:#ccfbf1; border-color:#0f766e; }
+      .tcb-adm-tile--teal .tcb-adm-tile__label   { color:#0f766e; }
+      .tcb-adm-tile--teal.is-active   { background:#ccfbf1; border-color:#0f766e; box-shadow:0 0 0 3px rgba(15,118,110,.15); }
+
+      .tcb-adm-tile--blue   { background:#f0f9ff; border-color:#bae6fd; }
+      .tcb-adm-tile--blue:hover   { background:#e0f2fe; border-color:#0369a1; }
+      .tcb-adm-tile--blue .tcb-adm-tile__label   { color:#0369a1; }
+      .tcb-adm-tile--blue.is-active   { background:#e0f2fe; border-color:#0369a1; box-shadow:0 0 0 3px rgba(3,105,161,.15); }
+
+      .tcb-adm-tile--indigo { background:#eef2ff; border-color:#c7d2fe; }
+      .tcb-adm-tile--indigo:hover { background:#e0e7ff; border-color:#4338ca; }
+      .tcb-adm-tile--indigo .tcb-adm-tile__label { color:#4338ca; }
+      .tcb-adm-tile--indigo.is-active { background:#e0e7ff; border-color:#4338ca; box-shadow:0 0 0 3px rgba(67,56,202,.15); }
+
+      .tcb-adm-tile--emerald { background:#ecfdf5; border-color:#a7f3d0; }
+      .tcb-adm-tile--emerald:hover { background:#d1fae5; border-color:#047857; }
+      .tcb-adm-tile--emerald .tcb-adm-tile__label { color:#047857; }
+      .tcb-adm-tile--emerald.is-active { background:#d1fae5; border-color:#047857; box-shadow:0 0 0 3px rgba(4,120,87,.15); }
+
       .tcb-adm-tile__label { display:block; font-size:11px; font-weight:800; text-transform:uppercase; letter-spacing:.07em; }
-      .tcb-adm-tile__val { display:block; font-size:28px; font-weight:800; color:#1d2327; margin-top:4px; line-height:1.1; }
+      .tcb-adm-tile__val { display:block; font-size:26px; font-weight:800; color:#1d2327; margin-top:4px; line-height:1.1; }
       .tcb-adm-tile__hint { display:block; font-size:11px; color:#50575e; margin-top:4px; }
 
+      .tcb-adm-bar { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px; margin-bottom:6px; }
+      .tcb-adm-sort { font-size:12px; color:#50575e; display:flex; align-items:center; gap:6px; }
+      .tcb-adm-sort a { text-decoration:none; padding:3px 9px; border-radius:999px; border:1px solid #dcdcde; background:#fff; color:#2c3338; font-weight:600; }
+      .tcb-adm-sort a.is-current { background:#176b3b; border-color:#176b3b; color:#fff; }
+
+      /* Option A Clean Admin Table */
+      .tcb-adm-table { border-collapse:collapse; border:1px solid #dcdcde; background:#fff; border-radius:8px; overflow:hidden; }
+      .tcb-adm-table thead th { background:#f7faf4; color:#176b3b; font-size:11px; font-weight:800; text-transform:uppercase; letter-spacing:.05em; border-bottom:1px solid #dcdcde; padding:10px 12px; }
+      .tcb-adm-table tbody td { padding:11px 12px; vertical-align:top; border-bottom:1px solid #eef2ec; line-height:1.38; }
       .tcb-order-row { cursor:pointer; }
       .tcb-order-row:hover td { background:#f5faf0 !important; }
+      .tcb-nowrap { white-space:nowrap; }
+      .tcb-tabular { font-variant-numeric:tabular-nums; }
+      .tcb-qty-pill { display:inline-flex; align-items:center; justify-content:center; min-width:26px; height:24px; padding:0 7px; border-radius:999px; background:#edf7df; color:#176b3b; font-weight:800; font-size:13px; }
+      .tcb-fulfill-cell { display:flex; flex-direction:column; gap:5px; }
+      .tcb-fulfill-lbl { display:inline-flex; align-items:center; gap:6px; font-size:12px; font-weight:600; color:#1d2327; cursor:pointer; white-space:nowrap; user-select:none; }
+      .tcb-fulfill-lbl input { margin:0; accent-color:#176b3b; }
+      .tcb-fulfill-lbl.is-done { color:#176b3b; }
 
-      /* Admin Detail Card Modal */
-      .tcb-adm-modal-bg { display:none; position:fixed; inset:0; z-index:100000; background:rgba(15,23,18,.58); padding:20px; overflow-y:auto; align-items:center; justify-content:center; }
-      .tcb-adm-modal-bg.is-open { display:flex; }
-      .tcb-adm-modal { background:#fff; border-radius:16px; width:100%; max-width:600px; overflow:hidden; box-shadow:0 24px 64px rgba(0,0,0,.28); margin:auto; font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
-      .tcb-adm-modal-head { display:flex; justify-content:space-between; align-items:flex-start; gap:12px; padding:20px 24px 16px; border-bottom:1px solid #e5e7eb; }
-      .tcb-adm-modal-body { padding:20px 24px; max-height:72vh; overflow-y:auto; }
-      .tcb-adm-modal-foot { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px; padding:14px 24px; background:#f8fafc; border-top:1px solid #e5e7eb; }
-      .tcb-card-pill { display:inline-block; padding:3px 9px; border-radius:999px; font-size:11px; font-weight:700; }
+      .tcb-card-pill { display:inline-block; padding:3px 9px; border-radius:999px; font-size:11px; font-weight:700; white-space:nowrap; line-height:1.3; }
       .tcb-card-pill--paid { background:#e6f6ea; color:#176b3b; }
       .tcb-card-pill--confirmed { background:#e0f2fe; color:#0369a1; }
       .tcb-card-pill--pending { background:#fef3c7; color:#92400e; }
       .tcb-card-pill--muted { background:#f1f5f9; color:#475569; }
       .tcb-card-pill--failed { background:#fee2e2; color:#991b1b; }
       .tcb-card-pill--src { background:#f1f5f9; color:#334155; }
-      .tcb-card-spot { display:grid; grid-template-columns:1fr 1fr .75fr; gap:10px; background:#edf7df; border:1px solid #c6e4a8; border-radius:12px; padding:14px 16px; margin-bottom:18px; }
+
+      /* Admin Detail Card Modal */
+      .tcb-adm-modal-bg { display:none; position:fixed; inset:0; z-index:100000; background:rgba(15,23,18,.58); padding:20px; overflow-y:auto; align-items:center; justify-content:center; }
+      .tcb-adm-modal-bg.is-open { display:flex; }
+      .tcb-adm-modal { background:#fff; border-radius:16px; width:100%; max-width:610px; overflow:hidden; box-shadow:0 24px 64px rgba(0,0,0,.28); margin:auto; font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
+      .tcb-adm-modal-head { display:flex; justify-content:space-between; align-items:flex-start; gap:12px; padding:20px 24px 16px; border-bottom:1px solid #e5e7eb; }
+      .tcb-adm-modal-body { padding:20px 24px; max-height:74vh; overflow-y:auto; }
+      .tcb-adm-modal-foot { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px; padding:14px 24px; background:#f8fafc; border-top:1px solid #e5e7eb; }
+      .tcb-card-spot { display:grid; grid-template-columns:1fr 1fr .75fr; gap:10px; background:#edf7df; border:1px solid #c6e4a8; border-radius:12px; padding:14px 16px; margin-bottom:16px; }
       .tcb-card-spot span { display:block; font-size:10px; font-weight:800; text-transform:uppercase; letter-spacing:.06em; color:#176b3b; }
       .tcb-card-spot strong { display:block; font-size:15px; color:#1d2327; margin-top:2px; }
+      .tcb-card-fulfill-box { display:grid; grid-template-columns:1fr 1fr; gap:10px; background:#f8fafc; border:1px solid #e2e8f0; border-radius:12px; padding:12px 14px; margin-bottom:16px; }
+      .tcb-card-fulfill-item label { display:flex; align-items:center; gap:8px; font-size:13px; font-weight:700; color:#1d2327; cursor:pointer; }
+      .tcb-card-fulfill-item small { display:block; margin:3px 0 0 24px; font-size:11px; color:#64748b; }
       .tcb-card-sec { margin-bottom:16px; }
       .tcb-card-sec h4 { margin:0 0 8px; font-size:11px; text-transform:uppercase; letter-spacing:.07em; color:#64748b; }
       .tcb-card-grid { display:grid; grid-template-columns:1fr 1fr; gap:8px 16px; font-size:13px; }
@@ -267,9 +521,11 @@ function tcb_render_order_dashboard() {
       .tcb-wa-btn { display:inline-flex; align-items:center; padding:5px 12px; border-radius:999px; background:#176b3b; color:#fff !important; font-size:12px; font-weight:700; text-decoration:none; }
       .tcb-call-btn { display:inline-flex; align-items:center; padding:5px 12px; border-radius:999px; background:#fff; border:1px solid #cbd5e1; color:#1d2327 !important; font-size:12px; font-weight:700; text-decoration:none; }
 
-      @media(max-width:782px) {
-        .tcb-adm-tiles { grid-template-columns:1fr; }
-        .tcb-card-spot, .tcb-card-grid { grid-template-columns:1fr; }
+      @media(max-width:960px) {
+        .tcb-adm-tiles { grid-template-columns:repeat(2, minmax(0, 1fr)); }
+      }
+      @media(max-width:640px) {
+        .tcb-adm-tiles, .tcb-card-spot, .tcb-card-grid, .tcb-card-fulfill-box { grid-template-columns:1fr; }
       }
       @media print {
         body.tcb-printing-ticket * { visibility:hidden !important; }
@@ -306,29 +562,44 @@ function tcb_render_order_dashboard() {
             <div class="notice notice-success is-dismissible"><p>Order permanently deleted.</p></div>
         <?php endif; ?>
 
-        <!-- Clickable 3-Tile Summary Bar -->
+        <!-- Always-Visible 6-Tile Admin Dashboard -->
         <div class="tcb-adm-tiles">
-            <a href="<?php echo esc_url($confirmed_url); ?>" class="tcb-adm-tile tcb-adm-tile--green <?php echo ($view === 'all' && $status_filter === 'confirmed') ? 'is-active' : ''; ?>">
+            <a href="<?php echo esc_url($tile_url('confirmed')); ?>" class="tcb-adm-tile tcb-adm-tile--green <?php echo ($view === 'all' && $status_filter === 'confirmed') ? 'is-active' : ''; ?>">
                 <span class="tcb-adm-tile__label">Confirmed Orders</span>
-                <strong class="tcb-adm-tile__val"><?php echo esc_html($confirmed_orders_count); ?></strong>
-                <span class="tcb-adm-tile__hint"><?php echo ($view === 'all' && $status_filter === 'confirmed') ? 'Filtered · Click to show all' : 'Paid & Pay on Pickup · Click to filter'; ?></span>
+                <strong class="tcb-adm-tile__val" id="tcb-adm-stat-confirmed"><?php echo esc_html($metrics['confirmed_orders']); ?></strong>
+                <span class="tcb-adm-tile__hint" id="tcb-adm-stat-confirmed-sub"><?php echo esc_html($metrics['confirmed_sets']); ?> total sets · Paid &amp; Pay on Pickup</span>
             </a>
-            <a href="<?php echo esc_url($confirmed_url); ?>" class="tcb-adm-tile tcb-adm-tile--green <?php echo ($view === 'all' && $status_filter === 'confirmed') ? 'is-active' : ''; ?>">
-                <span class="tcb-adm-tile__label">Confirmed Total Sets</span>
-                <strong class="tcb-adm-tile__val"><?php echo esc_html($confirmed_sets_count); ?></strong>
-                <span class="tcb-adm-tile__hint">Total turkeys to prepare</span>
-            </a>
-            <a href="<?php echo esc_url($pending_url); ?>" class="tcb-adm-tile tcb-adm-tile--amber <?php echo ($view === 'all' && $status_filter === 'pending') ? 'is-active' : ''; ?>">
+            <a href="<?php echo esc_url($tile_url('pending')); ?>" class="tcb-adm-tile tcb-adm-tile--amber <?php echo ($view === 'all' && $status_filter === 'pending') ? 'is-active' : ''; ?>">
                 <span class="tcb-adm-tile__label">Pending Orders</span>
-                <strong class="tcb-adm-tile__val"><?php echo esc_html($pending_orders_count); ?></strong>
-                <span class="tcb-adm-tile__hint"><?php echo ($view === 'all' && $status_filter === 'pending') ? 'Filtered · Click to show all' : 'No confirmed order yet · Click to filter'; ?></span>
+                <strong class="tcb-adm-tile__val"><?php echo esc_html($metrics['pending_orders']); ?></strong>
+                <span class="tcb-adm-tile__hint">No confirmed order yet</span>
+            </a>
+            <a href="<?php echo esc_url($tile_url('online')); ?>" class="tcb-adm-tile tcb-adm-tile--teal <?php echo ($view === 'all' && $status_filter === 'online') ? 'is-active' : ''; ?>">
+                <span class="tcb-adm-tile__label">Online Orders</span>
+                <strong class="tcb-adm-tile__val"><?php echo esc_html($metrics['online_orders']); ?></strong>
+                <span class="tcb-adm-tile__hint"><?php echo esc_html($metrics['online_sets']); ?> sets · Confirmed website checkout</span>
+            </a>
+            <a href="<?php echo esc_url($tile_url('pos')); ?>" class="tcb-adm-tile tcb-adm-tile--blue <?php echo ($view === 'all' && $status_filter === 'pos') ? 'is-active' : ''; ?>">
+                <span class="tcb-adm-tile__label">POS Orders</span>
+                <strong class="tcb-adm-tile__val"><?php echo esc_html($metrics['pos_orders']); ?></strong>
+                <span class="tcb-adm-tile__hint"><?php echo esc_html($metrics['pos_sets']); ?> sets · Confirmed counter / manual</span>
+            </a>
+            <a href="<?php echo esc_url($tile_url('prepared')); ?>" class="tcb-adm-tile tcb-adm-tile--indigo <?php echo ($view === 'all' && $status_filter === 'prepared') ? 'is-active' : ''; ?>">
+                <span class="tcb-adm-tile__label">Prepared</span>
+                <strong class="tcb-adm-tile__val" id="tcb-adm-stat-prepared"><?php echo esc_html($metrics['prepared_orders']); ?></strong>
+                <span class="tcb-adm-tile__hint" id="tcb-adm-stat-prepared-sub"><?php echo esc_html($metrics['prepared_sets'] . ' / ' . $metrics['confirmed_sets']); ?> sets prepared</span>
+            </a>
+            <a href="<?php echo esc_url($tile_url('picked_up')); ?>" class="tcb-adm-tile tcb-adm-tile--emerald <?php echo ($view === 'all' && $status_filter === 'picked_up') ? 'is-active' : ''; ?>">
+                <span class="tcb-adm-tile__label">Picked Up</span>
+                <strong class="tcb-adm-tile__val" id="tcb-adm-stat-pickedup"><?php echo esc_html($metrics['picked_up_orders']); ?></strong>
+                <span class="tcb-adm-tile__hint" id="tcb-adm-stat-pickedup-sub"><?php echo esc_html($metrics['picked_up_sets'] . ' / ' . $metrics['confirmed_sets']); ?> sets picked up</span>
             </a>
         </div>
 
         <!-- Collapsible Manual Over-the-Counter Order Form -->
-        <div id="tcb-admin-manual-wrap" style="display:none; background:#fff; border:1px solid #c3c4c7; border-left:4px solid #176b3b; border-radius:6px; padding:18px 22px; margin:14px 0 18px; max-width:980px;">
+        <div id="tcb-admin-manual-wrap" style="display:none; background:#fff; border:1px solid #c3c4c7; border-left:4px solid #176b3b; border-radius:6px; padding:18px 22px; margin:14px 0 18px; max-width:1080px;">
             <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
-                <h2 style="margin:0; color:#176b3b;">Add Over-the-Counter / Manual Order</h2>
+                <h2 style="margin:0; color:#176b3b;">Add Over-the-Counter / POS Order</h2>
                 <button type="button" id="tcb-close-manual-form" class="button">Close</button>
             </div>
             <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" id="tcb-admin-manual-form">
@@ -403,73 +674,73 @@ function tcb_render_order_dashboard() {
             </form>
         </div>
 
-        <ul class="subsubsub">
-            <li class="all">
-                <a href="<?php echo esc_url($base_url); ?>" class="<?php echo ($view === 'all' && $status_filter === '') ? 'current' : ''; ?>">
-                    All <span class="count">(<?php echo esc_html($active_count); ?>)</span>
-                </a> |
-            </li>
-            <li class="confirmed">
-                <a href="<?php echo esc_url(add_query_arg('status', 'confirmed', $base_url)); ?>" class="<?php echo ($view === 'all' && $status_filter === 'confirmed') ? 'current' : ''; ?>">
-                    Confirmed <span class="count">(<?php echo esc_html($confirmed_orders_count); ?>)</span>
-                </a> |
-            </li>
-            <li class="pending">
-                <a href="<?php echo esc_url(add_query_arg('status', 'pending', $base_url)); ?>" class="<?php echo ($view === 'all' && $status_filter === 'pending') ? 'current' : ''; ?>">
-                    Pending <span class="count">(<?php echo esc_html($pending_orders_count); ?>)</span>
-                </a> |
-            </li>
-            <li class="trash">
-                <a href="<?php echo esc_url(add_query_arg('view', 'trash', $base_url)); ?>" class="<?php echo ($view === 'trash') ? 'current' : ''; ?>">
-                    Trash <span class="count">(<?php echo esc_html($trash_count); ?>)</span>
-                </a>
-            </li>
-        </ul>
+        <div class="tcb-adm-bar">
+            <ul class="subsubsub" style="margin:0;">
+                <li><a href="<?php echo esc_url($base_url); ?>" class="<?php echo ($view === 'all' && $status_filter === '') ? 'current' : ''; ?>">All <span class="count">(<?php echo esc_html($metrics['active_orders']); ?>)</span></a> |</li>
+                <li><a href="<?php echo esc_url($tile_url('confirmed')); ?>" class="<?php echo ($view === 'all' && $status_filter === 'confirmed') ? 'current' : ''; ?>">Confirmed <span class="count">(<?php echo esc_html($metrics['confirmed_orders']); ?>)</span></a> |</li>
+                <li><a href="<?php echo esc_url($tile_url('pending')); ?>" class="<?php echo ($view === 'all' && $status_filter === 'pending') ? 'current' : ''; ?>">Pending <span class="count">(<?php echo esc_html($metrics['pending_orders']); ?>)</span></a> |</li>
+                <li><a href="<?php echo esc_url($tile_url('online')); ?>" class="<?php echo ($view === 'all' && $status_filter === 'online') ? 'current' : ''; ?>">Online <span class="count">(<?php echo esc_html($metrics['online_orders']); ?>)</span></a> |</li>
+                <li><a href="<?php echo esc_url($tile_url('pos')); ?>" class="<?php echo ($view === 'all' && $status_filter === 'pos') ? 'current' : ''; ?>">POS <span class="count">(<?php echo esc_html($metrics['pos_orders']); ?>)</span></a> |</li>
+                <li><a href="<?php echo esc_url($tile_url('prepared')); ?>" class="<?php echo ($view === 'all' && $status_filter === 'prepared') ? 'current' : ''; ?>">Prepared <span class="count">(<?php echo esc_html($metrics['prepared_orders']); ?>)</span></a> |</li>
+                <li><a href="<?php echo esc_url($tile_url('picked_up')); ?>" class="<?php echo ($view === 'all' && $status_filter === 'picked_up') ? 'current' : ''; ?>">Picked Up <span class="count">(<?php echo esc_html($metrics['picked_up_orders']); ?>)</span></a> |</li>
+                <li><a href="<?php echo esc_url(add_query_arg('view', 'trash', $base_url)); ?>" class="<?php echo ($view === 'trash') ? 'current' : ''; ?>">Trash <span class="count">(<?php echo esc_html($trash_count); ?>)</span></a></li>
+            </ul>
+            <div class="tcb-adm-sort">
+                <span>Sort:</span>
+                <a href="<?php echo esc_url($sort_pickup_url); ?>" class="<?php echo ($sort_by === 'pickup') ? 'is-current' : ''; ?>">Pickup Time</a>
+                <a href="<?php echo esc_url($sort_placed_url); ?>" class="<?php echo ($sort_by === 'placed') ? 'is-current' : ''; ?>">Newest Placed</a>
+            </div>
+        </div>
 
-        <table class="wp-list-table widefat fixed striped" style="margin-top:10px;">
+        <table class="wp-list-table widefat fixed tcb-adm-table" style="margin-top:6px;">
             <thead>
                 <tr>
-                    <th style="width: 105px;">Order Date</th>
-                    <th style="width: 175px;">Order Ref</th>
-                    <th>Item</th>
-                    <th>Customer</th>
-                    <th>Contact Info</th>
-                    <th style="width: 150px;">Pickup Schedule</th>
-                    <th style="width: 48px;">Qty</th>
-                    <th style="width: 85px;">Promo</th>
-                    <th style="width: 95px;">Total Paid</th>
-                    <th style="width: 145px;">Status</th>
+                    <th style="width: 125px;">Pickup</th>
+                    <th style="width: 180px;">Order &amp; Item</th>
+                    <th>Customer &amp; Contact</th>
+                    <th style="width: 55px; text-align:center;">Qty</th>
+                    <th style="width: 105px;">Total</th>
+                    <th style="width: 120px;">Fulfillment</th>
+                    <th style="width: 128px;">Status</th>
                 </tr>
             </thead>
             <tbody>
                 <?php if (empty($results)) : ?>
-                    <tr><td colspan="10"><?php echo ($view === 'trash') ? 'Trash is empty.' : 'No matching orders found.'; ?></td></tr>
+                    <tr><td colspan="7" style="text-align:center; padding:24px; color:#64748b;"><?php echo ($view === 'trash') ? 'Trash is empty.' : 'No matching orders found.'; ?></td></tr>
                 <?php else : ?>
                     <?php foreach ($results as $row) : 
                         $cls = tcb_classify_order_status($row->status, $row->customer_email, $row->customer_phone, $confirmed_lookup);
                         if ($cls['is_paid']) {
-                            $status_color = 'color: #176b3b; font-weight: bold;';
+                            $pill_class = 'tcb-card-pill--paid';
                         } elseif ($cls['is_confirmed']) {
-                            $status_color = 'color: #0369a1; font-weight: bold;';
+                            $pill_class = 'tcb-card-pill--confirmed';
                         } elseif ($cls['is_resolved_pending']) {
-                            $status_color = 'color: #64748b;';
+                            $pill_class = 'tcb-card-pill--muted';
                         } elseif ($cls['is_pending']) {
-                            $status_color = 'color: #b45309; font-weight: 600;';
+                            $pill_class = 'tcb-card-pill--pending';
                         } else {
-                            $status_color = 'color: #dc2626;';
+                            $pill_class = 'tcb-card-pill--failed';
                         }
 
-                        $schedule = tcb_parse_pickup_schedule($row->preferred_date);
+                        $schedule     = tcb_parse_pickup_schedule($row->preferred_date);
                         $source_label = !empty($row->order_source) ? $row->order_source : 'Online';
-                        $is_manual = (stripos($source_label, 'Manual') !== false);
+                        $is_manual    = tcb_is_pos_order($source_label);
+                        $compact_st   = tcb_format_compact_status($row->status, $cls['is_resolved_pending']);
+                        $is_prep      = (int) $row->is_prepared === 1;
+                        $is_pick      = (int) $row->is_picked_up === 1;
                     ?>
                         <tr class="tcb-order-row" data-order-id="<?php echo esc_attr($row->id); ?>" title="Click to view full order card">
-                            <td><?php echo esc_html(date('M d, H:i', strtotime($row->order_date))); ?></td>
+                            <td class="tcb-nowrap">
+                                <strong style="color:#176b3b; font-size:13px;"><?php echo esc_html($schedule['short_date']); ?></strong><br>
+                                <strong style="color:#1d2327; font-size:12px;"><?php echo esc_html($schedule['time']); ?></strong>
+                            </td>
                             <td>
-                                <strong><?php echo esc_html($row->order_ref); ?></strong>
+                                <strong class="tcb-nowrap"><?php echo esc_html($row->order_ref); ?></strong>
                                 <?php if ($is_manual) : ?>
-                                    <br><span style="display:inline-block; margin-top:2px; background:#e0f2fe; color:#0369a1; padding:1px 6px; border-radius:4px; font-size:10px; font-weight:700;"><?php echo esc_html($source_label); ?></span>
+                                    <span style="display:inline-block; margin-left:4px; background:#e0f2fe; color:#0369a1; padding:1px 6px; border-radius:4px; font-size:10px; font-weight:700;">POS</span>
                                 <?php endif; ?>
+                                <br><span style="color:#50575e; font-size:12px;"><?php echo esc_html($row->item_name); ?></span>
+                                <br><small class="tcb-nowrap" style="color:#8c8f94;">Placed <?php echo esc_html(date('M j · g:i A', strtotime($row->order_date))); ?></small>
                                 <div class="row-actions">
                                     <span class="view"><a href="#" class="tcb-open-detail-link" data-order-id="<?php echo esc_attr($row->id); ?>">View Card</a> | </span>
                                     <?php if ($view === 'trash') : 
@@ -485,37 +756,46 @@ function tcb_render_order_dashboard() {
                                     <?php endif; ?>
                                 </div>
                             </td>
-                            <td><?php echo esc_html($row->item_name); ?></td>
                             <td>
-                                <?php echo esc_html($row->customer_name); ?>
-                                <?php if (!empty($row->notes)) : ?>
-                                    <br><small style="color:#666;">Note: <?php echo esc_html(wp_trim_words($row->notes, 14)); ?></small>
-                                <?php endif; ?>
-                            </td>
-                            <td>
+                                <strong><?php echo esc_html($row->customer_name); ?></strong><br>
+                                <span style="color:#176b3b; font-weight:600;"><?php echo esc_html($row->customer_phone); ?></span>
                                 <?php if (!empty($row->customer_email)) : ?>
-                                    <a href="mailto:<?php echo esc_attr($row->customer_email); ?>"><?php echo esc_html($row->customer_email); ?></a><br>
-                                <?php else : ?>
-                                    <span style="color:#888; font-size:12px;">No email</span><br>
+                                    <br><a href="mailto:<?php echo esc_attr($row->customer_email); ?>" style="font-size:12px; color:#50575e;"><?php echo esc_html($row->customer_email); ?></a>
                                 <?php endif; ?>
-                                <small><?php echo esc_html($row->customer_phone); ?></small>
+                                <?php if (!empty($row->notes)) : ?>
+                                    <div style="margin-top:5px; padding:5px 8px; background:#fffbeb; border-left:3px solid #d97706; border-radius:4px; font-size:11px; color:#78350f;">
+                                        <strong>Note:</strong> <?php echo esc_html(wp_trim_words($row->notes, 16)); ?>
+                                    </div>
+                                <?php endif; ?>
                             </td>
-                            <td>
-                                <strong><?php echo esc_html($schedule['date']); ?></strong><br>
-                                <small><?php echo esc_html($schedule['time']); ?></small>
+                            <td style="text-align:center;">
+                                <span class="tcb-qty-pill"><?php echo esc_html($row->sets); ?></span>
                             </td>
-                            <td><?php echo esc_html($row->sets); ?></td>
-                            <td>
+                            <td class="tcb-nowrap tcb-tabular">
+                                <strong>AED <?php echo esc_html(number_format((float)$row->amount, 2)); ?></strong>
                                 <?php if($row->promo_code): ?>
-                                    <span style="background:#edf7df; color:#176b3b; padding:3px 6px; border-radius:4px; font-size:11px; font-weight:bold;"><?php echo esc_html($row->promo_code); ?></span>
-                                <?php else: ?>-<?php endif; ?>
-                            </td>
-                            <td><strong>AED <?php echo esc_html(number_format((float)$row->amount, 2)); ?></strong></td>
-                            <td style="<?php echo $status_color; ?>">
-                                <?php echo esc_html($row->status); ?>
-                                <?php if ($cls['is_resolved_pending']) : ?>
-                                    <br><small style="color:#64748b; font-weight:600;">(Completed Later)</small>
+                                    <br><span style="background:#edf7df; color:#176b3b; padding:1px 5px; border-radius:4px; font-size:10px; font-weight:700;"><?php echo esc_html($row->promo_code); ?></span>
                                 <?php endif; ?>
+                            </td>
+                            <td>
+                                <?php if ($cls['is_confirmed'] && $view !== 'trash') : ?>
+                                    <div class="tcb-fulfill-cell">
+                                        <label class="tcb-fulfill-lbl <?php echo $is_prep ? 'is-done' : ''; ?>">
+                                            <input type="checkbox" class="tcb-adm-fulfill-cb" data-order-id="<?php echo esc_attr($row->id); ?>" data-field="prepared" <?php checked($is_prep); ?> />
+                                            <span>Prepared</span>
+                                        </label>
+                                        <label class="tcb-fulfill-lbl <?php echo $is_pick ? 'is-done' : ''; ?>">
+                                            <input type="checkbox" class="tcb-adm-fulfill-cb" data-order-id="<?php echo esc_attr($row->id); ?>" data-field="picked_up" <?php checked($is_pick); ?> />
+                                            <span>Picked Up</span>
+                                        </label>
+                                    </div>
+                                <?php else : ?>
+                                    <span style="color:#a7aaad;">&mdash;</span>
+                                <?php endif; ?>
+                            </td>
+                            <td class="tcb-nowrap">
+                                <span class="tcb-card-pill <?php echo esc_attr($pill_class); ?>"><?php echo esc_html($compact_st); ?></span>
+                                <span style="float:right; color:#94a3b8; font-weight:700;">&rsaquo;</span>
                             </td>
                         </tr>
                     <?php endforeach; ?>
@@ -547,7 +827,9 @@ function tcb_render_order_dashboard() {
 
     <script>
     (function(){
-        var adminOrders = <?php echo wp_json_encode($admin_orders_map, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?> || {};
+        var adminOrders  = <?php echo wp_json_encode($admin_orders_map, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?> || {};
+        var ajaxUrl      = '<?php echo esc_url(admin_url('admin-ajax.php')); ?>';
+        var fulfillNonce = '<?php echo esc_js($fulfill_nonce); ?>';
 
         var toggleBtn = document.getElementById('tcb-toggle-manual-form');
         var closeBtn  = document.getElementById('tcb-close-manual-form');
@@ -613,10 +895,95 @@ function tcb_render_order_dashboard() {
             toggleBtn.addEventListener('click', function(){
                 wrap.style.display = (wrap.style.display === 'none') ? 'block' : 'none';
             });
+        function showAdminNotice(msg, isError) {
+            var existing = document.getElementById('tcb-adm-live-notice');
+            if (existing) existing.remove();
+            var wrapEl = document.querySelector('.wrap');
+            if (!wrapEl) return;
+            var div = document.createElement('div');
+            div.id = 'tcb-adm-live-notice';
+            div.className = 'notice ' + (isError ? 'notice-error' : 'notice-info') + ' is-dismissible';
+            var p = document.createElement('p');
+            p.textContent = msg;
+            div.appendChild(p);
+            var hr = wrapEl.querySelector('.wp-header-end');
+            if (hr && hr.parentNode) {
+                hr.parentNode.insertBefore(div, hr.nextSibling);
+            } else {
+                wrapEl.insertBefore(div, wrapEl.firstChild);
+            }
+            setTimeout(function(){ if (div.parentNode) div.remove(); }, 6000);
         }
-        if (closeBtn && wrap) {
-            closeBtn.addEventListener('click', function(){ wrap.style.display = 'none'; });
+
+        function updateAdminFulfillment(orderId, field, checked, triggerEl) {
+            var o = adminOrders[orderId];
+            var isPayOnPickup = (field === 'picked_up' && checked && o && String(o.status || '').toLowerCase().indexOf('pay on pickup') !== -1);
+
+            if (triggerEl) triggerEl.disabled = true;
+
+            var body = new URLSearchParams();
+            body.append('action', 'tcb_admin_toggle_fulfillment');
+            body.append('nonce', fulfillNonce);
+            body.append('order_id', orderId);
+            body.append('field', field);
+            body.append('state', checked ? '1' : '0');
+
+            fetch(ajaxUrl, { method: 'POST', body: body })
+                .then(function(r){ return r.json(); })
+                .then(function(res){
+                    if (triggerEl) triggerEl.disabled = false;
+                    if (res.success && res.data) {
+                        var d = res.data;
+                        if (adminOrders[orderId]) {
+                            adminOrders[orderId].is_prepared          = d.is_prepared;
+                            adminOrders[orderId].prepared_at_display  = d.prepared_at_display;
+                            adminOrders[orderId].is_picked_up         = d.is_picked_up;
+                            adminOrders[orderId].picked_up_at_display = d.picked_up_at_display;
+                        }
+                        syncRowCheckboxes(orderId, d.is_prepared, d.is_picked_up);
+
+                        if (d.metrics) {
+                            var pVal = document.getElementById('tcb-adm-stat-prepared');
+                            var pSub = document.getElementById('tcb-adm-stat-prepared-sub');
+                            var uVal = document.getElementById('tcb-adm-stat-pickedup');
+                            var uSub = document.getElementById('tcb-adm-stat-pickedup-sub');
+                            if (pVal) pVal.textContent = d.metrics.prepared_orders;
+                            if (pSub) pSub.textContent = d.metrics.prepared_sets + ' / ' + d.metrics.confirmed_sets + ' sets prepared';
+                            if (uVal) uVal.textContent = d.metrics.picked_up_orders;
+                            if (uSub) uSub.textContent = d.metrics.picked_up_sets + ' / ' + d.metrics.confirmed_sets + ' sets picked up';
+                        }
+
+                        if (isPayOnPickup) {
+                            showAdminNotice('Order ' + o.order_ref + ' marked Picked Up. Reminder: confirm counter payment has been collected for this Pay on Pickup order.', false);
+                        }
+
+                        if (currentOrder && String(currentOrder.id) === String(orderId)) {
+                            openOrderCard(orderId);
+                        }
+                    } else {
+                        if (triggerEl) triggerEl.checked = !checked;
+                        showAdminNotice(res.data || 'Could not update fulfillment status.', true);
+                    }
+                })
+                .catch(function(){
+                    if (triggerEl) {
+                        triggerEl.disabled = false;
+                        triggerEl.checked = !checked;
+                    }
+                    showAdminNotice('Connection error. Please try again.', true);
+                });
         }
+
+        document.addEventListener('change', function(e){
+            if (e.target && e.target.classList.contains('tcb-adm-fulfill-cb')) {
+                updateAdminFulfillment(
+                    e.target.getAttribute('data-order-id'),
+                    e.target.getAttribute('data-field'),
+                    e.target.checked,
+                    e.target
+                );
+            }
+        });
 
         // Order Details Modal Logic
         var dModal   = document.getElementById('tcb-admin-detail-modal');
@@ -653,14 +1020,23 @@ function tcb_render_order_dashboard() {
             var telClean = String(o.customer_phone || '').replace(/[^+\d]/g, '');
             var waNum    = formatWaPhone(o.customer_phone);
             var contactBtns = '';
-            if (telClean) {
-                contactBtns += '<a class="tcb-call-btn" href="tel:' + esc(telClean) + '">Call Guest</a>';
-            }
-            if (waNum) {
-                contactBtns += '<a class="tcb-wa-btn" href="https://wa.me/' + esc(waNum) + '" target="_blank" rel="noopener noreferrer">WhatsApp Guest</a>';
-            }
-            if (o.customer_email) {
-                contactBtns += '<a class="tcb-call-btn" href="mailto:' + esc(o.customer_email) + '">Email Guest</a>';
+            if (telClean) { contactBtns += '<a class="tcb-call-btn" href="tel:' + esc(telClean) + '">Call Guest</a>'; }
+            if (waNum)    { contactBtns += '<a class="tcb-wa-btn" href="https://wa.me/' + esc(waNum) + '" target="_blank" rel="noopener noreferrer">WhatsApp Guest</a>'; }
+            if (o.customer_email) { contactBtns += '<a class="tcb-call-btn" href="mailto:' + esc(o.customer_email) + '">Email Guest</a>'; }
+
+            var fulfillBlock = '';
+            if (o.is_confirmed) {
+                fulfillBlock =
+                    '<div class="tcb-card-fulfill-box">' +
+                      '<div class="tcb-card-fulfill-item">' +
+                        '<label><input type="checkbox" class="tcb-adm-fulfill-cb" data-order-id="' + esc(o.id) + '" data-field="prepared"' + (o.is_prepared ? ' checked' : '') + '> Prepared</label>' +
+                        '<small>' + (o.prepared_at_display ? 'Marked: ' + esc(o.prepared_at_display) : 'Not prepared yet') + '</small>' +
+                      '</div>' +
+                      '<div class="tcb-card-fulfill-item">' +
+                        '<label><input type="checkbox" class="tcb-adm-fulfill-cb" data-order-id="' + esc(o.id) + '" data-field="picked_up"' + (o.is_picked_up ? ' checked' : '') + '> Picked Up</label>' +
+                        '<small>' + (o.picked_up_at_display ? 'Marked: ' + esc(o.picked_up_at_display) : 'Not picked up yet') + '</small>' +
+                      '</div>' +
+                    '</div>';
             }
 
             var notesBlock = o.notes
@@ -677,6 +1053,7 @@ function tcb_render_order_dashboard() {
                   '<div><span>Pickup Time</span><strong>' + esc(o.pickup_time) + '</strong></div>' +
                   '<div><span>Quantity</span><strong>' + esc(o.sets) + (o.sets === 1 ? ' Set' : ' Sets') + '</strong></div>' +
                 '</div>' +
+                fulfillBlock +
                 '<div class="tcb-card-sec">' +
                   '<h4>Customer &amp; Contact</h4>' +
                   '<div class="tcb-card-grid">' +
@@ -713,7 +1090,7 @@ function tcb_render_order_dashboard() {
 
         document.querySelectorAll('.tcb-order-row').forEach(function(tr){
             tr.addEventListener('click', function(e){
-                if (e.target.closest('a, button, input, select')) return;
+                if (e.target.closest('a, button, input, select, label')) return;
                 openOrderCard(tr.getAttribute('data-order-id'));
             });
         });
@@ -739,6 +1116,8 @@ function tcb_render_order_dashboard() {
                 'Status: ' + o.status,
                 'Item: ' + o.item_name + ' x ' + o.sets + ' set(s)',
                 'Pickup: ' + o.pickup_date + ' at ' + o.pickup_time,
+                'Prepared: ' + (o.is_prepared ? 'Yes' + (o.prepared_at_display ? ' (' + o.prepared_at_display + ')' : '') : 'No'),
+                'Picked Up: ' + (o.is_picked_up ? 'Yes' + (o.picked_up_at_display ? ' (' + o.picked_up_at_display + ')' : '') : 'No'),
                 'Guest: ' + o.customer_name + ' | ' + o.customer_phone + (o.customer_email ? ' | ' + o.customer_email : ''),
                 'Amount: AED ' + o.amount + (o.promo_code ? ' (Promo: ' + o.promo_code + ')' : ''),
                 'Ref: ' + (o.ngenius_ref || 'N/A'),
@@ -843,9 +1222,11 @@ function tcb_insert_manual_order($raw_data, $source = 'Manual - Admin') {
             'ngenius_ref'     => $gateway_ref,
             'status'          => $status,
             'order_source'    => sanitize_text_field($source),
+            'is_prepared'     => 0,
+            'is_picked_up'    => 0,
             'is_trashed'      => 0,
         ),
-        array('%s', '%s', '%s', '%s', '%s', '%s', '%s', '%d', '%s', '%f', '%f', '%s', '%s', '%s', '%d')
+        array('%s', '%s', '%s', '%s', '%s', '%s', '%s', '%d', '%s', '%f', '%f', '%s', '%s', '%s', '%d', '%d', '%d')
     );
 
     if ($inserted === false) {
@@ -973,6 +1354,8 @@ add_action('admin_init', 'tcb_register_settings');
 function tcb_register_settings() {
     register_setting('tcb_settings_group', 'tcb_enable_promo_field', array('sanitize_callback' => 'tcb_sanitize_checkbox'));
     register_setting('tcb_settings_group', 'tcb_foh_portal_pin', array('sanitize_callback' => 'tcb_sanitize_pin'));
+    register_setting('tcb_settings_group', 'tcb_enable_foh_channel_tiles', array('sanitize_callback' => 'tcb_sanitize_checkbox'));
+    register_setting('tcb_settings_group', 'tcb_enable_foh_fulfillment', array('sanitize_callback' => 'tcb_sanitize_checkbox'));
 
     register_setting('tcb_settings_group', 'tcb_email_logo_url', array('sanitize_callback' => 'esc_url_raw'));
     register_setting('tcb_settings_group', 'tcb_email_logo_width', array('sanitize_callback' => 'tcb_sanitize_logo_width'));
@@ -993,8 +1376,10 @@ function tcb_render_settings_page() {
     $defaults     = tcb_get_email_defaults();
     $current_user = wp_get_current_user();
 
-    $promo_enabled    = get_option('tcb_enable_promo_field', 'yes');
-    $foh_pin          = get_option('tcb_foh_portal_pin', $defaults['foh_pin']);
+    $promo_enabled       = get_option('tcb_enable_promo_field', 'yes');
+    $foh_pin             = get_option('tcb_foh_portal_pin', $defaults['foh_pin']);
+    $foh_channel_tiles   = get_option('tcb_enable_foh_channel_tiles', 'yes');
+    $foh_fulfillment     = get_option('tcb_enable_foh_fulfillment', 'no');
 
     $logo_url         = get_option('tcb_email_logo_url', $defaults['logo_url']);
     $logo_width       = (int) get_option('tcb_email_logo_width', $defaults['logo_width']);
@@ -1058,7 +1443,7 @@ function tcb_render_settings_page() {
                     <th scope="row">Enable Promo Code Field</th>
                     <td>
                         <input type="checkbox" name="tcb_enable_promo_field" id="tcb_enable_promo_field" value="yes" <?php checked($promo_enabled, 'yes'); ?> />
-                        <label for="tcb_enable_promo_field">Display the promo code input box on the frontend checkout form.</label>
+                        <label for="tcb_enable_promo_field">Display the promo code input box on the public checkout form.</label>
                     </td>
                 </tr>
                 <tr valign="top">
@@ -1067,8 +1452,24 @@ function tcb_render_settings_page() {
                         <input type="text" name="tcb_foh_portal_pin" id="tcb_foh_portal_pin" value="<?php echo esc_attr($foh_pin); ?>" class="regular-text" style="max-width: 220px; font-weight: bold; letter-spacing: 0.1em;" required />
                         <p class="description">
                             Create any WordPress page (e.g., <code>/foh-orders/</code>) and paste the shortcode <code>[tcb_foh_orders]</code>.<br>
-                            Share that link and this PIN with the FOH team to review orders and add counter bookings. Changing the PIN immediately locks out older sessions.
+                            Share that link and this PIN with the FOH team. Changing the PIN immediately locks out older sessions.
                         </p>
+                    </td>
+                </tr>
+                <tr valign="top">
+                    <th scope="row">FOH Online &amp; POS Tiles</th>
+                    <td>
+                        <input type="checkbox" name="tcb_enable_foh_channel_tiles" id="tcb_enable_foh_channel_tiles" value="yes" <?php checked($foh_channel_tiles, 'yes'); ?> />
+                        <label for="tcb_enable_foh_channel_tiles">Show the <strong>Online Orders</strong> and <strong>POS Orders</strong> tiles on the frontend FOH portal.</label>
+                        <p class="description">These tiles always stay visible in the WordPress Admin dashboard.</p>
+                    </td>
+                </tr>
+                <tr valign="top">
+                    <th scope="row">FOH Prepared &amp; Picked Up</th>
+                    <td>
+                        <input type="checkbox" name="tcb_enable_foh_fulfillment" id="tcb_enable_foh_fulfillment" value="yes" <?php checked($foh_fulfillment, 'yes'); ?> />
+                        <label for="tcb_enable_foh_fulfillment">Show the <strong>Prepared</strong> and <strong>Picked Up</strong> tiles and checkboxes on the frontend FOH portal.</label>
+                        <p class="description">Off by default on the frontend. Always stays visible in the WordPress Admin dashboard. Takes effect on the FOH page immediately after clicking Refresh.</p>
                     </td>
                 </tr>
             </table>
@@ -1390,14 +1791,14 @@ function tcb_export_orders_csv() {
     $output = fopen('php://output', 'w');
     
     fputcsv($output, array(
-        'Order Ref', 'Order Source', 'Item Name', 'Customer Name', 'Email', 'Phone', 'Pickup Date', 'Pickup Time', 'Qty', 'Promo Code', 'Discount (AED)', 'Amount Paid (AED)', 'Gateway / POS Ref', 'Status', 'Order Placed On', 'Notes'
+        'Order Ref', 'Order Source', 'Item Name', 'Customer Name', 'Email', 'Phone', 'Pickup Date', 'Pickup Time', 'Qty', 'Promo Code', 'Discount (AED)', 'Amount Paid (AED)', 'Gateway / POS Ref', 'Status', 'Prepared', 'Prepared At', 'Picked Up', 'Picked Up At', 'Order Placed On', 'Notes'
     ));
 
     foreach ($results as $row) {
-        $schedule = explode(' at ', $row['preferred_date']);
+        $schedule    = explode(' at ', $row['preferred_date']);
         $pickup_date = isset($schedule[0]) ? $schedule[0] : $row['preferred_date'];
         $pickup_time = isset($schedule[1]) ? $schedule[1] : '';
-        $source = !empty($row['order_source']) ? $row['order_source'] : 'Online';
+        $source      = !empty($row['order_source']) ? $row['order_source'] : 'Online';
 
         fputcsv($output, array_map('tcb_csv_safe_cell', array(
             $row['order_ref'],
@@ -1414,6 +1815,10 @@ function tcb_export_orders_csv() {
             $row['amount'],
             $row['ngenius_ref'],
             $row['status'],
+            ((int) $row['is_prepared'] === 1) ? 'Yes' : 'No',
+            !empty($row['prepared_at']) ? $row['prepared_at'] : '',
+            ((int) $row['is_picked_up'] === 1) ? 'Yes' : 'No',
+            !empty($row['picked_up_at']) ? $row['picked_up_at'] : '',
             $row['order_date'],
             $row['notes']
         )));
@@ -1605,9 +2010,11 @@ function tcb_process_turkey_payment() {
             'amount'          => $final_amount,
             'status'          => 'Pending',
             'order_source'    => 'Online',
+            'is_prepared'     => 0,
+            'is_picked_up'    => 0,
             'is_trashed'      => 0
         ),
-        array('%s', '%s', '%s', '%s', '%s', '%s', '%s', '%d', '%s', '%f', '%f', '%s', '%s', '%d')
+        array('%s', '%s', '%s', '%s', '%s', '%s', '%s', '%d', '%s', '%f', '%f', '%s', '%s', '%d', '%d', '%d')
     );
 
     if ($final_amount <= 0) {
@@ -1703,34 +2110,51 @@ function tcb_render_verification_status() {
 }
 
 function tcb_parse_pickup_schedule($preferred_date) {
-    $raw = trim((string) $preferred_date);
-    $parts = explode(' at ', $raw);
+    $raw      = trim((string) $preferred_date);
+    $parts    = explode(' at ', $raw);
     $raw_date = isset($parts[0]) ? trim($parts[0]) : '';
     $raw_time = isset($parts[1]) ? trim($parts[1]) : '';
 
     $formatted_date = 'Not specified';
+    $short_date     = 'Not set';
+    $sort_date      = '9999-99-99';
     if (!empty($raw_date)) {
         $ts = strtotime($raw_date);
-        $formatted_date = ($ts !== false) ? date('F j, Y', $ts) : $raw_date;
+        if ($ts !== false) {
+            $formatted_date = date('F j, Y', $ts);
+            $short_date     = date('D, M j', $ts);
+            $sort_date      = date('Y-m-d', $ts);
+        } else {
+            $formatted_date = $raw_date;
+            $short_date     = $raw_date;
+        }
     }
 
     $formatted_time = 'Not specified';
+    $sort_time      = '99:99';
     if (!empty($raw_time)) {
         $ts_time = strtotime($raw_time);
-        $formatted_time = ($ts_time !== false) ? date('g:i A', $ts_time) : $raw_time;
+        if ($ts_time !== false) {
+            $formatted_time = date('g:i A', $ts_time);
+            $sort_time      = date('H:i', $ts_time);
+        } else {
+            $formatted_time = $raw_time;
+        }
     }
 
     return array(
-        'raw_date' => $raw_date,
-        'date'     => $formatted_date,
-        'time'     => $formatted_time,
+        'raw_date'   => $raw_date,
+        'date'       => $formatted_date,
+        'short_date' => $short_date,
+        'time'       => $formatted_time,
+        'sort_key'   => $sort_date . ' ' . $sort_time,
     );
 }
 
 function tcb_build_order_details_table($order_data, $is_admin = false) {
-    $schedule = tcb_parse_pickup_schedule($order_data['preferred_date']);
-    $discount = floatval($order_data['discount_amount']);
-    $amount   = floatval($order_data['amount']);
+    $schedule      = tcb_parse_pickup_schedule($order_data['preferred_date']);
+    $discount      = floatval($order_data['discount_amount']);
+    $amount        = floatval($order_data['amount']);
     $email_display = !empty($order_data['customer_email']) ? esc_html($order_data['customer_email']) : 'Not provided';
 
     $rows = array(
@@ -1959,7 +2383,7 @@ function tcb_send_new_order_email($order_data) {
 }
 
 // ==========================================
-// 10. FRONTEND FOH ORDERS PORTAL (MOBILE-FIRST + PIN + DETAIL CARD)
+// 10. FRONTEND FOH ORDERS PORTAL (OPTION A TABLE + TOGGLEABLE TILES)
 // ==========================================
 function tcb_foh_get_client_ip() {
     if (!empty($_SERVER['HTTP_CF_CONNECTING_IP'])) {
@@ -2016,40 +2440,52 @@ function tcb_ajax_foh_fetch_orders() {
         $schedule       = tcb_parse_pickup_schedule($row['preferred_date']);
         $cls            = tcb_classify_order_status($row['status'], $row['customer_email'], $row['customer_phone'], $confirmed_lookup);
         $display_status = $cls['is_resolved_pending'] ? 'Pending (Completed Later)' : $row['status'];
+        $source         = !empty($row['order_source']) ? $row['order_source'] : 'Online';
 
         $orders[] = array(
-            'id'                  => (int) $row['id'],
-            'order_ref'           => $row['order_ref'],
-            'order_source'        => !empty($row['order_source']) ? $row['order_source'] : 'Online',
-            'item_name'           => $row['item_name'],
-            'customer_name'       => $row['customer_name'],
-            'customer_email'      => $row['customer_email'],
-            'customer_phone'      => $row['customer_phone'],
-            'pickup_raw'          => $schedule['raw_date'],
-            'pickup_date'         => $schedule['date'],
-            'pickup_time'         => $schedule['time'],
-            'sets'                => (int) $row['sets'],
-            'promo_code'          => $row['promo_code'],
-            'discount_amount'     => number_format((float) $row['discount_amount'], 2),
-            'discount_raw'        => (float) $row['discount_amount'],
-            'amount'              => number_format((float) $row['amount'], 2),
-            'ngenius_ref'         => $row['ngenius_ref'],
-            'status'              => $display_status,
-            'is_paid'             => $cls['is_paid'],
-            'is_confirmed'        => $cls['is_confirmed'],
-            'is_pending'          => $cls['is_pending'],
-            'is_resolved_pending' => $cls['is_resolved_pending'],
-            'is_failed'           => $cls['is_failed'],
-            'notes'               => (string) $row['notes'],
-            'order_date'          => date('M j, Y · g:i A', strtotime($row['order_date'])),
+            'id'                   => (int) $row['id'],
+            'order_ref'            => $row['order_ref'],
+            'order_source'         => $source,
+            'is_pos'               => tcb_is_pos_order($source),
+            'item_name'            => $row['item_name'],
+            'customer_name'        => $row['customer_name'],
+            'customer_email'       => $row['customer_email'],
+            'customer_phone'       => $row['customer_phone'],
+            'pickup_raw'           => $schedule['raw_date'],
+            'pickup_date'          => $schedule['date'],
+            'pickup_short_date'    => $schedule['short_date'],
+            'pickup_time'          => $schedule['time'],
+            'pickup_sort'          => $schedule['sort_key'],
+            'sets'                 => (int) $row['sets'],
+            'promo_code'           => $row['promo_code'],
+            'discount_amount'      => number_format((float) $row['discount_amount'], 2),
+            'discount_raw'         => (float) $row['discount_amount'],
+            'amount'               => number_format((float) $row['amount'], 2),
+            'ngenius_ref'          => $row['ngenius_ref'],
+            'status'               => $display_status,
+            'compact_status'       => tcb_format_compact_status($row['status'], $cls['is_resolved_pending']),
+            'is_paid'              => $cls['is_paid'],
+            'is_confirmed'         => $cls['is_confirmed'],
+            'is_pending'           => $cls['is_pending'],
+            'is_resolved_pending'  => $cls['is_resolved_pending'],
+            'is_failed'            => $cls['is_failed'],
+            'is_prepared'          => (int) $row['is_prepared'] === 1,
+            'prepared_at_display'  => tcb_format_timestamp_display($row['prepared_at']),
+            'is_picked_up'         => (int) $row['is_picked_up'] === 1,
+            'picked_up_at_display' => tcb_format_timestamp_display($row['picked_up_at']),
+            'notes'                => (string) $row['notes'],
+            'order_date'           => date('M j · g:i A', strtotime($row['order_date'])),
+            'order_sort'           => $row['order_date'],
         );
     }
 
     wp_send_json_success(array(
-        'token'       => $valid_tok,
-        'write_nonce' => wp_create_nonce('tcb_foh_add_order'),
-        'orders'      => $orders,
-        'synced'      => current_time('M j, Y · g:i A'),
+        'token'               => $valid_tok,
+        'write_nonce'         => wp_create_nonce('tcb_foh_write_action'),
+        'show_channel_tiles'  => (get_option('tcb_enable_foh_channel_tiles', 'yes') === 'yes'),
+        'fulfillment_enabled' => (get_option('tcb_enable_foh_fulfillment', 'no') === 'yes'),
+        'orders'              => $orders,
+        'synced'              => current_time('M j, Y · g:i A'),
     ));
 }
 
@@ -2061,7 +2497,7 @@ function tcb_ajax_foh_add_order() {
     tcb_foh_verify_request_auth();
 
     $nonce = isset($_POST['write_nonce']) ? sanitize_text_field($_POST['write_nonce']) : '';
-    if (empty($nonce) || !wp_verify_nonce($nonce, 'tcb_foh_add_order')) {
+    if (empty($nonce) || !wp_verify_nonce($nonce, 'tcb_foh_write_action')) {
         wp_send_json_error('Session expired. Please click Refresh and try again.');
     }
 
@@ -2076,6 +2512,34 @@ function tcb_ajax_foh_add_order() {
     ));
 }
 
+add_action('wp_ajax_nopriv_tcb_foh_toggle_fulfillment', 'tcb_ajax_foh_toggle_fulfillment');
+add_action('wp_ajax_tcb_foh_toggle_fulfillment', 'tcb_ajax_foh_toggle_fulfillment');
+
+function tcb_ajax_foh_toggle_fulfillment() {
+    nocache_headers();
+    tcb_foh_verify_request_auth();
+
+    if (get_option('tcb_enable_foh_fulfillment', 'no') !== 'yes') {
+        wp_send_json_error('Fulfillment tracking is currently disabled for the frontend portal.');
+    }
+
+    $nonce = isset($_POST['write_nonce']) ? sanitize_text_field($_POST['write_nonce']) : '';
+    if (empty($nonce) || !wp_verify_nonce($nonce, 'tcb_foh_write_action')) {
+        wp_send_json_error('Session expired. Please click Refresh and try again.');
+    }
+
+    $order_id = isset($_POST['order_id']) ? intval($_POST['order_id']) : 0;
+    $field    = isset($_POST['field']) ? sanitize_key($_POST['field']) : '';
+    $state    = (isset($_POST['state']) && $_POST['state'] === '1') ? 1 : 0;
+
+    $result = tcb_update_order_fulfillment($order_id, $field, $state);
+    if (is_wp_error($result)) {
+        wp_send_json_error($result->get_error_message());
+    }
+
+    wp_send_json_success($result);
+}
+
 add_shortcode('tcb_foh_orders', 'tcb_render_foh_portal');
 
 function tcb_render_foh_portal() {
@@ -2085,9 +2549,9 @@ function tcb_render_foh_portal() {
     ob_start();
     ?>
     <style>
-      .tcb-foh { --g:#176b3b; --g2:#0d4d2b; --a:#76c84b; --bg:#edf7df; --amber:#b45309; --amber-bg:#fffbeb; --ink:#272329; --mut:#5d655d; --line:rgba(39,35,41,.14); font-family:Inter,system-ui,-apple-system,sans-serif; color:var(--ink); max-width:1180px; margin:20px auto; padding:0 12px; }
+      .tcb-foh { --g:#176b3b; --g2:#0d4d2b; --a:#76c84b; --bg:#edf7df; --amber:#b45309; --amber-bg:#fffbeb; --ink:#272329; --mut:#5d655d; --line:rgba(39,35,41,.14); font-family:Inter,system-ui,-apple-system,sans-serif; color:var(--ink); max-width:1200px; margin:20px auto; padding:0 12px; }
       .tcb-foh * { box-sizing:border-box; }
-      .tcb-foh-card { background:#fff; border:1px solid var(--line); border-radius:20px; padding:28px 24px; box-shadow:0 18px 48px rgba(23,107,59,.10); }
+      .tcb-foh-card { background:#fff; border:1px solid var(--line); border-radius:20px; padding:26px 24px; box-shadow:0 18px 48px rgba(23,107,59,.10); }
       .tcb-foh-lock { max-width:420px; margin:30px auto; text-align:center; }
       .tcb-foh-lock img { width:160px; max-width:100%; height:auto; margin:0 auto 18px; display:block; }
       .tcb-foh-lock h2 { margin:0 0 8px; font-size:24px; color:var(--g); }
@@ -2095,49 +2559,54 @@ function tcb_render_foh_portal() {
       .tcb-foh-pin-input { width:100%; padding:14px 16px; border:2px solid var(--line); border-radius:12px; font-size:20px; font-weight:700; text-align:center; letter-spacing:.25em; margin-bottom:14px; }
       .tcb-foh-pin-input:focus { border-color:var(--g); outline:none; }
 
-      /* Scoped High-Specificity Buttons (Prevent Theme/Elementor Hover Overrides) */
+      /* Scoped High-Specificity Buttons */
       #tcb-foh-root button.tcb-foh-btn,
       #tcb-foh-root a.tcb-foh-btn {
         display:inline-flex !important;
         align-items:center !important;
         justify-content:center !important;
-        min-height:42px !important;
-        padding:10px 18px !important;
+        min-height:40px !important;
+        padding:9px 16px !important;
         border-radius:999px !important;
         border:1px solid transparent !important;
         font-size:13px !important;
         font-weight:700 !important;
-        letter-spacing:.02em !important;
+        letter-spacing:.01em !important;
         text-transform:none !important;
         cursor:pointer !important;
         transition:background-color .16s ease, border-color .16s ease, color .16s ease, transform .16s ease !important;
         text-decoration:none !important;
         box-shadow:none !important;
+        line-height:1.2 !important;
       }
-      #tcb-foh-root button.tcb-foh-btn--primary { background:#176b3b !important; color:#ffffff !important; width:100% !important; font-size:14px !important; }
+      #tcb-foh-root button.tcb-foh-btn--primary { background:#176b3b !important; color:#ffffff !important; width:100% !important; font-size:14px !important; min-height:46px !important; }
       #tcb-foh-root button.tcb-foh-btn--primary:hover,
       #tcb-foh-root button.tcb-foh-btn--primary:focus-visible { background:#0d4d2b !important; color:#ffffff !important; }
 
-      #tcb-foh-root button.tcb-foh-btn--accent { background:#176b3b !important; color:#ffffff !important; padding:9px 16px !important; }
+      #tcb-foh-root button.tcb-foh-btn--accent { background:#176b3b !important; color:#ffffff !important; }
       #tcb-foh-root button.tcb-foh-btn--accent:hover,
       #tcb-foh-root button.tcb-foh-btn--accent:focus-visible { background:#0d4d2b !important; color:#ffffff !important; }
 
-      #tcb-foh-root button.tcb-foh-btn--ghost { background:#ffffff !important; color:#272329 !important; border-color:rgba(39,35,41,.22) !important; padding:9px 14px !important; }
+      #tcb-foh-root button.tcb-foh-btn--ghost { background:#ffffff !important; color:#272329 !important; border-color:rgba(39,35,41,.22) !important; }
       #tcb-foh-root button.tcb-foh-btn--ghost:hover,
       #tcb-foh-root button.tcb-foh-btn--ghost:focus-visible { background:#f3f9ec !important; border-color:#176b3b !important; color:#176b3b !important; }
 
       .tcb-foh-err { color:#b32d2e; font-size:13px; font-weight:700; margin-top:12px; min-height:20px; }
-      .tcb-foh-toast { display:none; margin-bottom:16px; padding:12px 16px; border-radius:12px; background:#e6f6ea; border:1px solid #a7ddb5; color:#176b3b; font-size:14px; font-weight:700; }
+      .tcb-foh-toast { display:none; margin-bottom:14px; padding:11px 15px; border-radius:12px; background:#e6f6ea; border:1px solid #a7ddb5; color:#176b3b; font-size:13px; font-weight:700; }
 
       .tcb-foh-top { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:14px; padding-bottom:16px; border-bottom:1px solid var(--line); margin-bottom:18px; }
       .tcb-foh-brand { display:flex; align-items:center; gap:12px; }
-      .tcb-foh-brand img { width:112px; height:auto; display:block; }
+      .tcb-foh-brand img { width:108px; height:auto; display:block; }
       .tcb-foh-brand h2 { margin:0; font-size:21px; color:var(--g); line-height:1.15; }
       .tcb-foh-brand small { display:block; color:var(--mut); font-size:12px; margin-top:2px; }
       .tcb-foh-top-actions { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
 
-      /* Interactive 3-Tile Summary Bar (High-Specificity Theme Protection) */
-      .tcb-foh-stats { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:12px; margin-bottom:18px; }
+      /* Adaptive Summary Tile Grid (2, 4, or 6 tiles) */
+      .tcb-foh-stats { display:grid; gap:12px; margin-bottom:16px; }
+      .tcb-foh-stats--2 { grid-template-columns:repeat(2, minmax(0, 1fr)); }
+      .tcb-foh-stats--4 { grid-template-columns:repeat(4, minmax(0, 1fr)); }
+      .tcb-foh-stats--6 { grid-template-columns:repeat(3, minmax(0, 1fr)); }
+
       #tcb-foh-root button.tcb-foh-stat {
         display:flex !important;
         flex-direction:column !important;
@@ -2145,7 +2614,7 @@ function tcb_render_foh_portal() {
         justify-content:center !important;
         text-align:left !important;
         width:100% !important;
-        padding:16px 18px !important;
+        padding:14px 16px !important;
         border-radius:14px !important;
         background:#edf7df !important;
         border:2px solid #cbe3b8 !important;
@@ -2154,7 +2623,7 @@ function tcb_render_foh_portal() {
         font-weight:normal !important;
         text-transform:none !important;
         letter-spacing:normal !important;
-        line-height:1.3 !important;
+        line-height:1.28 !important;
         box-shadow:none !important;
         outline:none !important;
         cursor:pointer !important;
@@ -2171,71 +2640,102 @@ function tcb_render_foh_portal() {
       #tcb-foh-root button.tcb-foh-stat.is-active {
         background:#e5f5d3 !important;
         border-color:#176b3b !important;
-        color:#272329 !important;
         box-shadow:0 0 0 3px rgba(23,107,59,.16) !important;
       }
 
-      #tcb-foh-root button.tcb-foh-stat--amber {
-        background:#fffbeb !important;
-        border-color:#f3d285 !important;
-      }
+      /* Tile Color Variants */
+      #tcb-foh-root button.tcb-foh-stat--amber { background:#fffbeb !important; border-color:#f3d285 !important; }
       #tcb-foh-root button.tcb-foh-stat--amber:hover,
-      #tcb-foh-root button.tcb-foh-stat--amber:focus-visible {
-        background:#fef3c7 !important;
-        border-color:#b45309 !important;
-        color:#272329 !important;
-        transform:translateY(-2px) !important;
-        box-shadow:0 8px 18px rgba(180,83,9,.12) !important;
-      }
-      #tcb-foh-root button.tcb-foh-stat--amber.is-active {
-        background:#fef3c7 !important;
-        border-color:#b45309 !important;
-        color:#272329 !important;
-        box-shadow:0 0 0 3px rgba(180,83,9,.18) !important;
-      }
+      #tcb-foh-root button.tcb-foh-stat--amber:focus-visible,
+      #tcb-foh-root button.tcb-foh-stat--amber.is-active { background:#fef3c7 !important; border-color:#b45309 !important; }
+      #tcb-foh-root button.tcb-foh-stat--amber.is-active { box-shadow:0 0 0 3px rgba(180,83,9,.18) !important; }
 
-      #tcb-foh-root button.tcb-foh-stat .tcb-foh-stat__label {
-        display:block !important;
+      #tcb-foh-root button.tcb-foh-stat--teal { background:#f0fdfa !important; border-color:#99f6e4 !important; }
+      #tcb-foh-root button.tcb-foh-stat--teal:hover,
+      #tcb-foh-root button.tcb-foh-stat--teal:focus-visible,
+      #tcb-foh-root button.tcb-foh-stat--teal.is-active { background:#ccfbf1 !important; border-color:#0f766e !important; }
+      #tcb-foh-root button.tcb-foh-stat--teal.is-active { box-shadow:0 0 0 3px rgba(15,118,110,.16) !important; }
+
+      #tcb-foh-root button.tcb-foh-stat--blue { background:#f0f9ff !important; border-color:#bae6fd !important; }
+      #tcb-foh-root button.tcb-foh-stat--blue:hover,
+      #tcb-foh-root button.tcb-foh-stat--blue:focus-visible,
+      #tcb-foh-root button.tcb-foh-stat--blue.is-active { background:#e0f2fe !important; border-color:#0369a1 !important; }
+      #tcb-foh-root button.tcb-foh-stat--blue.is-active { box-shadow:0 0 0 3px rgba(3,105,161,.16) !important; }
+
+      #tcb-foh-root button.tcb-foh-stat--indigo { background:#eef2ff !important; border-color:#c7d2fe !important; }
+      #tcb-foh-root button.tcb-foh-stat--indigo:hover,
+      #tcb-foh-root button.tcb-foh-stat--indigo:focus-visible,
+      #tcb-foh-root button.tcb-foh-stat--indigo.is-active { background:#e0e7ff !important; border-color:#4338ca !important; }
+      #tcb-foh-root button.tcb-foh-stat--indigo.is-active { box-shadow:0 0 0 3px rgba(67,56,202,.16) !important; }
+
+      #tcb-foh-root button.tcb-foh-stat--emerald { background:#ecfdf5 !important; border-color:#a7f3d0 !important; }
+      #tcb-foh-root button.tcb-foh-stat--emerald:hover,
+      #tcb-foh-root button.tcb-foh-stat--emerald:focus-visible,
+      #tcb-foh-root button.tcb-foh-stat--emerald.is-active { background:#d1fae5 !important; border-color:#047857 !important; }
+      #tcb-foh-root button.tcb-foh-stat--emerald.is-active { box-shadow:0 0 0 3px rgba(4,120,87,.16) !important; }
+
+      #tcb-foh-root button.tcb-foh-stat .tcb-foh-stat__label { display:block !important; font-size:11px !important; font-weight:800 !important; text-transform:uppercase !important; letter-spacing:.07em !important; color:#176b3b !important; }
+      #tcb-foh-root button.tcb-foh-stat--amber .tcb-foh-stat__label   { color:#b45309 !important; }
+      #tcb-foh-root button.tcb-foh-stat--teal .tcb-foh-stat__label    { color:#0f766e !important; }
+      #tcb-foh-root button.tcb-foh-stat--blue .tcb-foh-stat__label    { color:#0369a1 !important; }
+      #tcb-foh-root button.tcb-foh-stat--indigo .tcb-foh-stat__label  { color:#4338ca !important; }
+      #tcb-foh-root button.tcb-foh-stat--emerald .tcb-foh-stat__label { color:#047857 !important; }
+      #tcb-foh-root button.tcb-foh-stat .tcb-foh-stat__val { display:block !important; font-size:26px !important; font-weight:800 !important; margin-top:4px !important; color:#272329 !important; line-height:1.1 !important; font-variant-numeric:tabular-nums !important; }
+      #tcb-foh-root button.tcb-foh-stat .tcb-foh-stat__sub { display:block !important; font-size:12px !important; font-weight:500 !important; text-transform:none !important; letter-spacing:normal !important; color:#5d655d !important; margin-top:3px !important; }
+
+      .tcb-foh-controls { display:grid; grid-template-columns:1.3fr .9fr 1fr .9fr; gap:10px; margin-bottom:10px; }
+      .tcb-foh-field { width:100%; padding:10px 13px; border:1px solid var(--line); border-radius:10px; font:inherit; font-size:13.5px; background:#fff; color:var(--ink); }
+      .tcb-foh-field:focus { border-color:var(--g); outline:2px solid rgba(118,200,75,.35); }
+      .tcb-foh-meta-row { display:flex; justify-content:space-between; align-items:center; font-size:12px; color:var(--mut); margin-bottom:10px; padding:0 2px; }
+
+      /* Option A Optimized Desktop Table (Theme-Isolated, Zero Vertical Gridlines, No Wrapping) */
+      .tcb-foh-table-wrap { overflow-x:auto; border:1px solid var(--line); border-radius:14px; background:#fff; }
+      #tcb-foh-root table.tcb-foh-table { width:100% !important; border-collapse:collapse !important; border:0 !important; margin:0 !important; font-size:13.5px !important; line-height:1.38 !important; min-width:820px; }
+      #tcb-foh-root table.tcb-foh-table thead th {
+        position:sticky; top:0; z-index:2;
+        background:#f7faf4 !important;
+        color:#176b3b !important;
+        text-align:left !important;
         font-size:11px !important;
         font-weight:800 !important;
         text-transform:uppercase !important;
-        letter-spacing:.07em !important;
-        color:#176b3b !important;
+        letter-spacing:.06em !important;
+        padding:11px 14px !important;
+        border:0 !important;
+        border-bottom:1px solid rgba(39,35,41,.14) !important;
+        white-space:nowrap !important;
       }
-      #tcb-foh-root button.tcb-foh-stat--amber .tcb-foh-stat__label {
-        color:#b45309 !important;
-      }
-      #tcb-foh-root button.tcb-foh-stat .tcb-foh-stat__val {
-        display:block !important;
-        font-size:28px !important;
-        font-weight:800 !important;
-        margin-top:5px !important;
+      #tcb-foh-root table.tcb-foh-table tbody td {
+        padding:11px 14px !important;
+        border:0 !important;
+        border-bottom:1px solid #edf1ea !important;
+        vertical-align:top !important;
+        line-height:1.38 !important;
         color:#272329 !important;
-        line-height:1.1 !important;
+        background:transparent !important;
       }
-      #tcb-foh-root button.tcb-foh-stat .tcb-foh-stat__sub {
-        display:block !important;
-        font-size:12px !important;
-        font-weight:500 !important;
-        text-transform:none !important;
-        letter-spacing:normal !important;
-        color:#5d655d !important;
-        margin-top:4px !important;
-      }
+      #tcb-foh-root table.tcb-foh-table tbody tr:last-child td { border-bottom:0 !important; }
+      #tcb-foh-root table.tcb-foh-table tbody tr.tcb-foh-row { cursor:pointer; transition:background-color .12s ease; }
+      #tcb-foh-root table.tcb-foh-table tbody tr.tcb-foh-row:hover td { background:#f5faf0 !important; }
 
-      .tcb-foh-controls { display:grid; grid-template-columns:1.4fr 1fr 1fr; gap:10px; margin-bottom:12px; }
-      .tcb-foh-field { width:100%; padding:11px 14px; border:1px solid var(--line); border-radius:10px; font:inherit; font-size:14px; background:#fff; color:var(--ink); }
-      .tcb-foh-field:focus { border-color:var(--g); outline:2px solid rgba(118,200,75,.35); }
-      .tcb-foh-meta-row { display:flex; justify-content:space-between; align-items:center; font-size:12px; color:var(--mut); margin-bottom:12px; padding:0 2px; }
+      .tcb-t-nowrap { white-space:nowrap !important; }
+      .tcb-t-tabular { font-variant-numeric:tabular-nums !important; }
+      .tcb-t-pickup-date { display:block; color:#176b3b; font-weight:800; font-size:14px; white-space:nowrap; }
+      .tcb-t-pickup-time { display:inline-block; margin-top:3px; padding:2px 8px; border-radius:6px; background:#f2f6ef; color:#272329; font-weight:700; font-size:12px; white-space:nowrap; }
+      .tcb-t-ref { font-weight:800; color:#272329; font-size:13.5px; white-space:nowrap; }
+      .tcb-t-item { display:block; color:#5d655d; font-size:12.5px; margin-top:2px; }
+      .tcb-t-placed { display:block; color:#8b928b; font-size:11.5px; margin-top:2px; white-space:nowrap; }
+      .tcb-t-guest { font-weight:800; color:#272329; font-size:14px; }
+      .tcb-t-contact { display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; margin-top:3px; font-size:12.5px; }
+      .tcb-t-qty { display:inline-flex; align-items:center; justify-content:center; min-width:28px; height:26px; padding:0 8px; border-radius:999px; background:#edf7df; color:#176b3b; font-weight:800; font-size:13px; }
+      .tcb-t-price { font-weight:800; color:#272329; font-size:14px; white-space:nowrap; font-variant-numeric:tabular-nums; }
+      .tcb-t-status-wrap { display:flex; align-items:center; justify-content:space-between; gap:8px; white-space:nowrap; }
+      .tcb-t-chev { color:#9ca3af; font-size:16px; font-weight:700; line-height:1; }
 
-      /* Desktop Table */
-      .tcb-foh-table-wrap { overflow-x:auto; border:1px solid var(--line); border-radius:14px; }
-      .tcb-foh-table { width:100%; border-collapse:collapse; font-size:14px; min-width:780px; }
-      .tcb-foh-table th { background:#f7faf4; color:var(--g); text-align:left; font-size:11px; text-transform:uppercase; letter-spacing:.06em; padding:12px 14px; border-bottom:1px solid var(--line); }
-      .tcb-foh-table td { padding:13px 14px; border-bottom:1px solid #eef2ec; vertical-align:top; }
-      .tcb-foh-table tr:last-child td { border-bottom:0; }
-      .tcb-foh-row { cursor:pointer; transition:background .12s ease; }
-      .tcb-foh-row:hover td { background:#f5faf0; }
+      .tcb-foh-fulfill-stack { display:flex; flex-direction:column; gap:5px; }
+      .tcb-foh-fulfill-lbl { display:inline-flex; align-items:center; gap:6px; font-size:12px; font-weight:700; color:#272329; cursor:pointer; white-space:nowrap; user-select:none; }
+      .tcb-foh-fulfill-lbl input { margin:0; width:15px; height:15px; accent-color:#176b3b; cursor:pointer; }
+      .tcb-foh-fulfill-lbl.is-done { color:#176b3b; }
 
       /* Mobile Card List (Hidden on Desktop) */
       .tcb-foh-mobile-list { display:none; flex-direction:column; gap:12px; }
@@ -2243,7 +2743,7 @@ function tcb_render_foh_portal() {
       .tcb-mcard:active { border-color:var(--g); background:#fafdf7; }
       .tcb-mcard-top { display:flex; justify-content:space-between; align-items:flex-start; gap:8px; padding-bottom:10px; border-bottom:1px solid #eef2ec; margin-bottom:10px; }
       .tcb-mcard-pickup strong { display:block; font-size:15px; color:var(--g); line-height:1.2; }
-      .tcb-mcard-pickup span { display:block; font-size:13px; font-weight:700; color:var(--ink); margin-top:2px; }
+      .tcb-mcard-pickup span { display:inline-block; font-size:12px; font-weight:700; color:var(--ink); background:#f2f6ef; padding:2px 8px; border-radius:6px; margin-top:4px; }
       .tcb-mcard-right { text-align:right; }
       .tcb-mcard-qty { display:inline-block; background:var(--bg); color:var(--g); font-size:12px; font-weight:800; padding:3px 9px; border-radius:999px; margin-bottom:4px; }
       .tcb-mcard-guest { font-size:16px; font-weight:800; color:var(--ink); margin-bottom:2px; }
@@ -2252,20 +2752,35 @@ function tcb_render_foh_portal() {
       .tcb-mcard-pill-btn { display:inline-flex; align-items:center; justify-content:center; min-height:36px; padding:6px 12px; border-radius:999px; font-size:12px; font-weight:700; text-decoration:none; }
       .tcb-mcard-pill-btn--call { background:#f8fafc; border:1px solid var(--line); color:var(--ink); }
       .tcb-mcard-pill-btn--wa { background:var(--g); color:#fff; }
+      .tcb-mcard-fulfill { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:10px; }
+      .tcb-mcard-check-pill { display:inline-flex; align-items:center; gap:7px; padding:7px 12px; border-radius:999px; border:1px solid var(--line); background:#f8fafc; font-size:12.5px; font-weight:700; color:#272329; cursor:pointer; }
+      .tcb-mcard-check-pill.is-done { background:#e6f6ea; border-color:#86efac; color:#176b3b; }
+      .tcb-mcard-check-pill input { margin:0; width:16px; height:16px; accent-color:#176b3b; }
       .tcb-mcard-foot { display:flex; justify-content:space-between; align-items:center; padding-top:10px; border-top:1px solid #eef2ec; font-size:13px; }
       .tcb-mcard-tap { font-size:12px; font-weight:700; color:var(--g); }
 
-      .tcb-badge { display:inline-block; padding:4px 9px; border-radius:999px; font-size:11px; font-weight:800; }
+      /* Crisp Single-Line Badges */
+      #tcb-foh-root .tcb-badge {
+        display:inline-flex !important;
+        align-items:center !important;
+        padding:4px 10px !important;
+        border-radius:999px !important;
+        font-size:11.5px !important;
+        font-weight:800 !important;
+        line-height:1.2 !important;
+        white-space:nowrap !important;
+        letter-spacing:.01em !important;
+      }
       .tcb-badge--paid { background:#e6f6ea; color:#176b3b; }
       .tcb-badge--confirmed { background:#e0f2fe; color:#0369a1; }
       .tcb-badge--pending { background:#fef3c7; color:#92400e; }
       .tcb-badge--muted { background:#f1f5f9; color:#475569; }
       .tcb-badge--failed { background:#fee2e2; color:#991b1b; }
-      .tcb-source-tag { display:inline-block; margin-top:3px; padding:2px 7px; border-radius:6px; background:#e0f2fe; color:#0369a1; font-size:10px; font-weight:800; }
-      .tcb-note-box { margin-top:6px; padding:8px 10px; background:#fffbeb; border-left:3px solid #d97706; border-radius:6px; font-size:12px; color:#78350f; }
+      .tcb-source-tag { display:inline-block; margin-left:5px; padding:2px 6px; border-radius:5px; background:#e0f2fe; color:#0369a1; font-size:10px; font-weight:800; vertical-align:middle; }
+      .tcb-note-box { margin-top:6px; padding:6px 9px; background:#fffbeb; border-left:3px solid #d97706; border-radius:6px; font-size:12px; color:#78350f; line-height:1.35; }
       .tcb-foh-empty { text-align:center; padding:32px 16px; color:var(--mut); }
 
-      /* Shared Modals (Add Order + Order Details Card) */
+      /* Shared Modals */
       .tcb-foh-modal-bg { display:none; position:fixed; inset:0; z-index:99999; background:rgba(15,23,18,.6); padding:16px; overflow-y:auto; align-items:center; justify-content:center; }
       .tcb-foh-modal-bg.is-open { display:flex; }
       .tcb-foh-modal { background:#fff; border-radius:20px; width:100%; max-width:640px; max-height:92vh; display:flex; flex-direction:column; overflow:hidden; box-shadow:0 24px 64px rgba(0,0,0,.25); margin:auto; }
@@ -2278,15 +2793,25 @@ function tcb_render_foh_portal() {
       .tcb-foh-label { display:block; font-size:12px; font-weight:800; margin-bottom:5px; color:var(--ink); }
 
       /* Detail Card Internals */
-      .tcb-d-spot { display:grid; grid-template-columns:1fr 1fr .75fr; gap:10px; background:var(--bg); border:1px solid #c6e4a8; border-radius:14px; padding:14px 16px; margin-bottom:18px; }
+      .tcb-d-spot { display:grid; grid-template-columns:1fr 1fr .75fr; gap:10px; background:var(--bg); border:1px solid #c6e4a8; border-radius:14px; padding:14px 16px; margin-bottom:16px; }
       .tcb-d-spot span { display:block; font-size:10px; font-weight:800; text-transform:uppercase; letter-spacing:.06em; color:var(--g); }
       .tcb-d-spot strong { display:block; font-size:15px; color:var(--ink); margin-top:2px; }
+      .tcb-d-fulfill { display:grid; grid-template-columns:1fr 1fr; gap:10px; background:#f8fafc; border:1px solid #e2e8f0; border-radius:12px; padding:12px 14px; margin-bottom:16px; }
+      .tcb-d-fulfill label { display:flex; align-items:center; gap:8px; font-size:13.5px; font-weight:700; color:#272329; cursor:pointer; }
+      .tcb-d-fulfill input { width:17px; height:17px; accent-color:#176b3b; margin:0; }
+      .tcb-d-fulfill small { display:block; margin:3px 0 0 25px; font-size:11.5px; color:#5d655d; }
       .tcb-d-sec { margin-bottom:16px; }
       .tcb-d-sec h4 { margin:0 0 8px; font-size:11px; text-transform:uppercase; letter-spacing:.07em; color:var(--mut); }
       .tcb-d-grid { display:grid; grid-template-columns:1fr 1fr; gap:10px 16px; }
       .tcb-d-grid div span { display:block; font-size:11px; color:var(--mut); }
       .tcb-d-grid div strong { display:block; font-size:14px; color:var(--ink); word-break:break-word; }
       .tcb-d-notes { padding:11px 14px; background:#fffbeb; border-left:4px solid #d97706; border-radius:8px; font-size:13px; color:#78350f; white-space:pre-wrap; }
+
+      /* Tablet */
+      @media(max-width:980px) {
+        .tcb-foh-stats--4, .tcb-foh-stats--6 { grid-template-columns:repeat(2, minmax(0, 1fr)); }
+        .tcb-foh-controls { grid-template-columns:1fr 1fr; }
+      }
 
       /* Mobile Breakpoint */
       @media(max-width:760px) {
@@ -2296,19 +2821,10 @@ function tcb_render_foh_portal() {
         .tcb-foh-brand h2 { font-size:18px; }
         .tcb-foh-top-actions { width:100%; display:grid; grid-template-columns:1fr 1fr; gap:8px; }
         #tcb-foh-open-add { grid-column:1 / -1; }
-        .tcb-foh-stats { grid-template-columns:1fr 1fr; gap:10px; }
-        #tcb-foh-root button.tcb-foh-stat { padding:12px 14px !important; }
-        #tcb-foh-root button.tcb-foh-stat .tcb-foh-stat__val { font-size:24px !important; }
-        #tcb-foh-root button#tcb-tile-pending {
-          grid-column:1 / -1 !important;
-          display:grid !important;
-          grid-template-columns:1fr auto !important;
-          align-items:center !important;
-          column-gap:12px !important;
-        }
-        #tcb-foh-root button#tcb-tile-pending .tcb-foh-stat__label { grid-column:1 !important; grid-row:1 !important; }
-        #tcb-foh-root button#tcb-tile-pending .tcb-foh-stat__sub   { grid-column:1 !important; grid-row:2 !important; margin-top:2px !important; }
-        #tcb-foh-root button#tcb-tile-pending .tcb-foh-stat__val   { grid-column:2 !important; grid-row:1 / span 2 !important; margin-top:0 !important; font-size:26px !important; }
+        .tcb-foh-stats--2, .tcb-foh-stats--4, .tcb-foh-stats--6 { grid-template-columns:repeat(2, minmax(0, 1fr)); gap:10px; }
+        #tcb-foh-root button.tcb-foh-stat { padding:12px 13px !important; }
+        #tcb-foh-root button.tcb-foh-stat .tcb-foh-stat__val { font-size:22px !important; }
+        #tcb-foh-root button.tcb-foh-stat .tcb-foh-stat__sub { font-size:11px !important; }
         .tcb-foh-controls { grid-template-columns:1fr; gap:8px; }
         .tcb-foh-field, .tcb-foh-pin-input { font-size:16px; }
         .tcb-foh-table-wrap { display:none; }
@@ -2316,7 +2832,7 @@ function tcb_render_foh_portal() {
         .tcb-foh-modal-bg { padding:8px; align-items:flex-end; }
         .tcb-foh-modal { border-radius:18px 18px 14px 14px; max-height:94vh; }
         .tcb-foh-modal-head, .tcb-foh-modal-body, .tcb-foh-modal-foot { padding-left:16px; padding-right:16px; }
-        .tcb-foh-modal-grid, .tcb-d-spot, .tcb-d-grid { grid-template-columns:1fr; }
+        .tcb-foh-modal-grid, .tcb-d-spot, .tcb-d-grid, .tcb-d-fulfill { grid-template-columns:1fr; }
       }
 
       /* Print Styles: List vs. Single Ticket */
@@ -2375,22 +2891,37 @@ function tcb_render_foh_portal() {
 
         <div class="tcb-foh-toast" id="tcb-foh-toast" role="status"></div>
 
-        <!-- Clickable 3-Tile Summary Bar -->
-        <div class="tcb-foh-stats">
+        <!-- Dynamic Summary Tiles (Controlled by WordPress Settings) -->
+        <div class="tcb-foh-stats tcb-foh-stats--4" id="tcb-foh-stats">
           <button type="button" class="tcb-foh-stat is-active" id="tcb-tile-confirmed" data-filter="confirmed">
             <span class="tcb-foh-stat__label">Confirmed Orders</span>
-            <strong class="tcb-foh-stat__val" id="tcb-stat-orders">0</strong>
-            <small class="tcb-foh-stat__sub">Paid &amp; Pay on Pickup</small>
-          </button>
-          <button type="button" class="tcb-foh-stat is-active" id="tcb-tile-sets" data-filter="confirmed">
-            <span class="tcb-foh-stat__label">Confirmed Total Sets</span>
-            <strong class="tcb-foh-stat__val" id="tcb-stat-sets">0</strong>
-            <small class="tcb-foh-stat__sub">Total turkeys to prepare</small>
+            <strong class="tcb-foh-stat__val" id="tcb-stat-confirmed">0</strong>
+            <small class="tcb-foh-stat__sub" id="tcb-stat-confirmed-sub">0 total sets</small>
           </button>
           <button type="button" class="tcb-foh-stat tcb-foh-stat--amber" id="tcb-tile-pending" data-filter="pending">
             <span class="tcb-foh-stat__label">Pending Orders</span>
             <strong class="tcb-foh-stat__val" id="tcb-stat-pending">0</strong>
             <small class="tcb-foh-stat__sub">No confirmed order yet</small>
+          </button>
+          <button type="button" class="tcb-foh-stat tcb-foh-stat--teal" id="tcb-tile-online" data-filter="online">
+            <span class="tcb-foh-stat__label">Online Orders</span>
+            <strong class="tcb-foh-stat__val" id="tcb-stat-online">0</strong>
+            <small class="tcb-foh-stat__sub" id="tcb-stat-online-sub">0 sets · Website</small>
+          </button>
+          <button type="button" class="tcb-foh-stat tcb-foh-stat--blue" id="tcb-tile-pos" data-filter="pos">
+            <span class="tcb-foh-stat__label">POS Orders</span>
+            <strong class="tcb-foh-stat__val" id="tcb-stat-pos">0</strong>
+            <small class="tcb-foh-stat__sub" id="tcb-stat-pos-sub">0 sets · Counter</small>
+          </button>
+          <button type="button" class="tcb-foh-stat tcb-foh-stat--indigo" id="tcb-tile-prepared" data-filter="prepared" style="display:none !important;">
+            <span class="tcb-foh-stat__label">Prepared</span>
+            <strong class="tcb-foh-stat__val" id="tcb-stat-prepared">0</strong>
+            <small class="tcb-foh-stat__sub" id="tcb-stat-prepared-sub">0 / 0 sets prepared</small>
+          </button>
+          <button type="button" class="tcb-foh-stat tcb-foh-stat--emerald" id="tcb-tile-pickedup" data-filter="picked_up" style="display:none !important;">
+            <span class="tcb-foh-stat__label">Picked Up</span>
+            <strong class="tcb-foh-stat__val" id="tcb-stat-pickedup">0</strong>
+            <small class="tcb-foh-stat__sub" id="tcb-stat-pickedup-sub">0 / 0 sets picked up</small>
           </button>
         </div>
 
@@ -2402,8 +2933,17 @@ function tcb_render_foh_portal() {
           <select id="tcb-foh-status-filter" class="tcb-foh-field">
             <option value="confirmed">Paid / Confirmed Only</option>
             <option value="pending">Pending Only (Unresolved)</option>
+            <option value="online">Online Orders Only</option>
+            <option value="pos">POS Orders Only</option>
+            <option value="prepared">Prepared Only</option>
+            <option value="not_prepared">Not Yet Prepared</option>
+            <option value="picked_up">Picked Up Only</option>
             <option value="failed">Failed / Declined Only</option>
-            <option value="all">All Statuses (Incl. Pending)</option>
+            <option value="all">All Statuses</option>
+          </select>
+          <select id="tcb-foh-sort" class="tcb-foh-field">
+            <option value="pickup">Sort: Pickup Time</option>
+            <option value="placed">Sort: Newest Placed</option>
           </select>
         </div>
 
@@ -2412,17 +2952,18 @@ function tcb_render_foh_portal() {
           <span>Tap any order to open details card</span>
         </div>
 
-        <!-- Desktop Table View -->
+        <!-- Option A Optimized Desktop Table View -->
         <div class="tcb-foh-table-wrap">
           <table class="tcb-foh-table">
             <thead>
               <tr>
-                <th>Pickup Date &amp; Time</th>
-                <th>Order Ref &amp; Item</th>
-                <th>Customer &amp; Contact</th>
-                <th>Qty</th>
-                <th>Total</th>
-                <th>Status</th>
+                <th style="width:13%;">Pickup</th>
+                <th style="width:21%;">Order &amp; Item</th>
+                <th style="width:32%;">Customer &amp; Contact</th>
+                <th style="width:7%; text-align:center;">Qty</th>
+                <th style="width:12%;">Total</th>
+                <th id="tcb-foh-th-fulfill" style="width:12%; display:none;">Fulfillment</th>
+                <th style="width:15%;">Status</th>
               </tr>
             </thead>
             <tbody id="tcb-foh-tbody"></tbody>
@@ -2548,20 +3089,36 @@ function tcb_render_foh_portal() {
       var errEl      = document.getElementById('tcb-foh-err');
       var toastEl    = document.getElementById('tcb-foh-toast');
 
+      var statsWrap  = document.getElementById('tcb-foh-stats');
       var tbody      = document.getElementById('tcb-foh-tbody');
+      var thFulfill  = document.getElementById('tcb-foh-th-fulfill');
       var mobileList = document.getElementById('tcb-foh-mobile-list');
       var searchEl   = document.getElementById('tcb-foh-search');
       var dateEl     = document.getElementById('tcb-foh-date-filter');
       var statusEl   = document.getElementById('tcb-foh-status-filter');
+      var sortEl     = document.getElementById('tcb-foh-sort');
       var syncedEl   = document.getElementById('tcb-foh-synced');
       var showingEl  = document.getElementById('tcb-foh-showing-count');
 
-      var statOrders  = document.getElementById('tcb-stat-orders');
-      var statSets    = document.getElementById('tcb-stat-sets');
-      var statPending = document.getElementById('tcb-stat-pending');
-      var tileConf    = document.getElementById('tcb-tile-confirmed');
-      var tileSets    = document.getElementById('tcb-tile-sets');
-      var tilePend    = document.getElementById('tcb-tile-pending');
+      // Tiles
+      var tileConf   = document.getElementById('tcb-tile-confirmed');
+      var tilePend   = document.getElementById('tcb-tile-pending');
+      var tileOnline = document.getElementById('tcb-tile-online');
+      var tilePos    = document.getElementById('tcb-tile-pos');
+      var tilePrep   = document.getElementById('tcb-tile-prepared');
+      var tilePick   = document.getElementById('tcb-tile-pickedup');
+
+      var statConf     = document.getElementById('tcb-stat-confirmed');
+      var statConfSub  = document.getElementById('tcb-stat-confirmed-sub');
+      var statPend     = document.getElementById('tcb-stat-pending');
+      var statOnline   = document.getElementById('tcb-stat-online');
+      var statOnlineSub= document.getElementById('tcb-stat-online-sub');
+      var statPos      = document.getElementById('tcb-stat-pos');
+      var statPosSub   = document.getElementById('tcb-stat-pos-sub');
+      var statPrep     = document.getElementById('tcb-stat-prepared');
+      var statPrepSub  = document.getElementById('tcb-stat-prepared-sub');
+      var statPick     = document.getElementById('tcb-stat-pickedup');
+      var statPickSub  = document.getElementById('tcb-stat-pickedup-sub');
 
       // Add Order Modal
       var modalEl     = document.getElementById('tcb-foh-modal');
@@ -2586,11 +3143,14 @@ function tcb_render_foh_portal() {
       var detailPrint  = document.getElementById('tcb-foh-print-ticket');
       var detailMsg    = document.getElementById('tcb-foh-copy-msg');
 
-      var allOrders     = [];
-      var ordersByRef   = {};
-      var activeDetail  = null;
-      var writeNonce    = '';
-      var fAmtEdited    = false;
+      var allOrders          = [];
+      var ordersByRef        = {};
+      var ordersById         = {};
+      var activeDetail       = null;
+      var writeNonce         = '';
+      var showChannelTiles   = true;
+      var fulfillmentEnabled = false;
+      var fAmtEdited         = false;
 
       function esc(str) {
         return String(str || '').replace(/[&<>"']/g, function(m) {
@@ -2618,7 +3178,42 @@ function tcb_render_foh_portal() {
         if (!toastEl) return;
         toastEl.textContent = msg;
         toastEl.style.display = 'block';
-        setTimeout(function(){ toastEl.style.display = 'none'; }, 6000);
+        setTimeout(function(){ toastEl.style.display = 'none'; }, 5500);
+      }
+
+      function setTileVisibility(el, visible) {
+        if (!el) return;
+        el.style.setProperty('display', visible ? 'flex' : 'none', 'important');
+      }
+
+      function applyPortalSettings() {
+        setTileVisibility(tileOnline, showChannelTiles);
+        setTileVisibility(tilePos, showChannelTiles);
+        setTileVisibility(tilePrep, fulfillmentEnabled);
+        setTileVisibility(tilePick, fulfillmentEnabled);
+
+        var count = 2 + (showChannelTiles ? 2 : 0) + (fulfillmentEnabled ? 2 : 0);
+        statsWrap.classList.remove('tcb-foh-stats--2', 'tcb-foh-stats--4', 'tcb-foh-stats--6');
+        statsWrap.classList.add('tcb-foh-stats--' + count);
+
+        thFulfill.style.display = fulfillmentEnabled ? '' : 'none';
+
+        // Sync dropdown options with enabled features
+        ['online', 'pos'].forEach(function(val){
+          var opt = statusEl.querySelector('option[value="' + val + '"]');
+          if (opt) opt.hidden = !showChannelTiles;
+        });
+        ['prepared', 'not_prepared', 'picked_up'].forEach(function(val){
+          var opt = statusEl.querySelector('option[value="' + val + '"]');
+          if (opt) opt.hidden = !fulfillmentEnabled;
+        });
+
+        if (!showChannelTiles && (statusEl.value === 'online' || statusEl.value === 'pos')) {
+          statusEl.value = 'confirmed';
+        }
+        if (!fulfillmentEnabled && (statusEl.value === 'prepared' || statusEl.value === 'not_prepared' || statusEl.value === 'picked_up')) {
+          statusEl.value = 'confirmed';
+        }
       }
 
       function populateModalTimes(dateStr) {
@@ -2655,6 +3250,68 @@ function tcb_render_foh_portal() {
         modalEl.setAttribute('aria-hidden', 'true');
       }
 
+      function toggleFohFulfillment(orderId, field, checked, triggerEl) {
+        if (!fulfillmentEnabled) return;
+        var o = ordersById[orderId];
+        if (!o) return;
+
+        var isPayOnPickup = (field === 'picked_up' && checked && String(o.status || '').toLowerCase().indexOf('pay on pickup') !== -1);
+
+        var tok = sessionStorage.getItem(storageKey);
+        if (!tok) return;
+
+        if (triggerEl) triggerEl.disabled = true;
+
+        var fd = new URLSearchParams();
+        fd.append('action', 'tcb_foh_toggle_fulfillment');
+        fd.append('token', tok);
+        fd.append('write_nonce', writeNonce);
+        fd.append('order_id', orderId);
+        fd.append('field', field);
+        fd.append('state', checked ? '1' : '0');
+
+        fetch(ajaxUrl, { method: 'POST', body: fd })
+          .then(function(r){ return r.json(); })
+          .then(function(res){
+            if (triggerEl) triggerEl.disabled = false;
+            if (res.success && res.data) {
+              var d = res.data;
+              o.is_prepared          = d.is_prepared;
+              o.prepared_at_display  = d.prepared_at_display;
+              o.is_picked_up         = d.is_picked_up;
+              o.picked_up_at_display = d.picked_up_at_display;
+              renderOrders();
+              if (isPayOnPickup) {
+                showToast(o.order_ref + ' marked Picked Up. Reminder: collect counter payment for this Pay on Pickup order.');
+              }
+              if (activeDetail && activeDetail.id === o.id) {
+                openDetailCard(o.order_ref);
+              }
+            } else {
+              if (triggerEl) triggerEl.checked = !checked;
+              showToast(res.data || 'Could not update fulfillment status.');
+            }
+          })
+          .catch(function(){
+            if (triggerEl) {
+              triggerEl.disabled = false;
+              triggerEl.checked = !checked;
+            }
+            showToast('Connection error. Please try again.');
+          });
+      }
+
+      document.getElementById('tcb-foh-root').addEventListener('change', function(e){
+        if (e.target && e.target.classList.contains('tcb-foh-fulfill-cb')) {
+          toggleFohFulfillment(
+            parseInt(e.target.getAttribute('data-order-id'), 10),
+            e.target.getAttribute('data-field'),
+            e.target.checked,
+            e.target
+          );
+        }
+      });
+
       function openDetailCard(ref) {
         var o = ordersByRef[ref];
         if (!o) return;
@@ -2664,20 +3321,29 @@ function tcb_render_foh_portal() {
         detailTitle.textContent = o.order_ref;
         detailBadges.innerHTML =
           '<span class="tcb-badge ' + badgeClassFor(o) + '">' + esc(o.status) + '</span>' +
-          '<span class="tcb-source-tag" style="margin-top:0;">' + esc(o.order_source) + '</span>' +
+          '<span class="tcb-source-tag" style="margin-left:0;">' + esc(o.order_source) + '</span>' +
           '<span style="font-size:12px; color:#5d655d;">Placed: ' + esc(o.order_date) + '</span>';
 
         var telClean = String(o.customer_phone || '').replace(/[^+\d]/g, '');
         var waNum    = formatWaPhone(o.customer_phone);
         var contactBtns = '';
-        if (telClean) {
-          contactBtns += '<a class="tcb-mcard-pill-btn tcb-mcard-pill-btn--call" href="tel:' + esc(telClean) + '">Call Guest</a>';
-        }
-        if (waNum) {
-          contactBtns += '<a class="tcb-mcard-pill-btn tcb-mcard-pill-btn--wa" href="https://wa.me/' + esc(waNum) + '" target="_blank" rel="noopener noreferrer">WhatsApp</a>';
-        }
-        if (o.customer_email) {
-          contactBtns += '<a class="tcb-mcard-pill-btn tcb-mcard-pill-btn--call" href="mailto:' + esc(o.customer_email) + '">Email</a>';
+        if (telClean) { contactBtns += '<a class="tcb-mcard-pill-btn tcb-mcard-pill-btn--call" href="tel:' + esc(telClean) + '">Call Guest</a>'; }
+        if (waNum)    { contactBtns += '<a class="tcb-mcard-pill-btn tcb-mcard-pill-btn--wa" href="https://wa.me/' + esc(waNum) + '" target="_blank" rel="noopener noreferrer">WhatsApp</a>'; }
+        if (o.customer_email) { contactBtns += '<a class="tcb-mcard-pill-btn tcb-mcard-pill-btn--call" href="mailto:' + esc(o.customer_email) + '">Email</a>'; }
+
+        var fulfillHtml = '';
+        if (fulfillmentEnabled && o.is_confirmed) {
+          fulfillHtml =
+            '<div class="tcb-d-fulfill">' +
+              '<div>' +
+                '<label><input type="checkbox" class="tcb-foh-fulfill-cb" data-order-id="' + esc(o.id) + '" data-field="prepared"' + (o.is_prepared ? ' checked' : '') + '> Prepared</label>' +
+                '<small>' + (o.prepared_at_display ? 'Marked: ' + esc(o.prepared_at_display) : 'Not prepared yet') + '</small>' +
+              '</div>' +
+              '<div>' +
+                '<label><input type="checkbox" class="tcb-foh-fulfill-cb" data-order-id="' + esc(o.id) + '" data-field="picked_up"' + (o.is_picked_up ? ' checked' : '') + '> Picked Up</label>' +
+                '<small>' + (o.picked_up_at_display ? 'Marked: ' + esc(o.picked_up_at_display) : 'Not picked up yet') + '</small>' +
+              '</div>' +
+            '</div>';
         }
 
         var notesBlock = o.notes
@@ -2694,6 +3360,7 @@ function tcb_render_foh_portal() {
             '<div><span>Pickup Time</span><strong>' + esc(o.pickup_time) + '</strong></div>' +
             '<div><span>Quantity</span><strong>' + esc(o.sets) + (o.sets === 1 ? ' Set' : ' Sets') + '</strong></div>' +
           '</div>' +
+          fulfillHtml +
           '<div class="tcb-d-sec">' +
             '<h4>Customer &amp; Contact</h4>' +
             '<div class="tcb-d-grid">' +
@@ -2731,11 +3398,14 @@ function tcb_render_foh_portal() {
       function syncTileHighlight() {
         var s = statusEl.value;
         tileConf.classList.toggle('is-active', s === 'confirmed');
-        tileSets.classList.toggle('is-active', s === 'confirmed');
         tilePend.classList.toggle('is-active', s === 'pending');
+        tileOnline.classList.toggle('is-active', s === 'online');
+        tilePos.classList.toggle('is-active', s === 'pos');
+        tilePrep.classList.toggle('is-active', s === 'prepared');
+        tilePick.classList.toggle('is-active', s === 'picked_up');
       }
 
-      [tileConf, tileSets, tilePend].forEach(function(tile){
+      [tileConf, tilePend, tileOnline, tilePos, tilePrep, tilePick].forEach(function(tile){
         tile.addEventListener('click', function(){
           var target = tile.getAttribute('data-filter');
           statusEl.value = (statusEl.value === target) ? 'all' : target;
@@ -2771,17 +3441,22 @@ function tcb_render_foh_portal() {
       detailCopy.addEventListener('click', function(){
         if (!activeDetail) return;
         var o = activeDetail;
-        var text = [
+        var lines = [
           'Order Ref: ' + o.order_ref + ' (' + o.order_source + ')',
           'Status: ' + o.status,
           'Item: ' + o.item_name + ' x ' + o.sets + ' set(s)',
-          'Pickup: ' + o.pickup_date + ' at ' + o.pickup_time,
-          'Guest: ' + o.customer_name + ' | ' + o.customer_phone + (o.customer_email ? ' | ' + o.customer_email : ''),
-          'Amount: AED ' + o.amount + (o.promo_code ? ' (Promo: ' + o.promo_code + ')' : ''),
-          'Ref: ' + (o.ngenius_ref || 'N/A'),
-          'Notes: ' + (o.notes || 'None')
-        ].join('\n');
+          'Pickup: ' + o.pickup_date + ' at ' + o.pickup_time
+        ];
+        if (fulfillmentEnabled && o.is_confirmed) {
+          lines.push('Prepared: ' + (o.is_prepared ? 'Yes' + (o.prepared_at_display ? ' (' + o.prepared_at_display + ')' : '') : 'No'));
+          lines.push('Picked Up: ' + (o.is_picked_up ? 'Yes' + (o.picked_up_at_display ? ' (' + o.picked_up_at_display + ')' : '') : 'No'));
+        }
+        lines.push('Guest: ' + o.customer_name + ' | ' + o.customer_phone + (o.customer_email ? ' | ' + o.customer_email : ''));
+        lines.push('Amount: AED ' + o.amount + (o.promo_code ? ' (Promo: ' + o.promo_code + ')' : ''));
+        lines.push('Ref: ' + (o.ngenius_ref || 'N/A'));
+        lines.push('Notes: ' + (o.notes || 'None'));
 
+        var text = lines.join('\n');
         if (navigator.clipboard && navigator.clipboard.writeText) {
           navigator.clipboard.writeText(text).then(function(){
             detailMsg.textContent = 'Copied!';
@@ -2806,15 +3481,15 @@ function tcb_render_foh_portal() {
         setTimeout(cleanup, 1500);
       });
 
-      // Delegated Click Handlers (Desktop Table + Mobile Cards)
+      // Delegated Click Handlers (Ignore links, buttons, checkboxes, and labels)
       tbody.addEventListener('click', function(e){
-        if (e.target.closest('a, button')) return;
+        if (e.target.closest('a, button, input, label')) return;
         var tr = e.target.closest('tr[data-ref]');
         if (tr) openDetailCard(tr.getAttribute('data-ref'));
       });
 
       mobileList.addEventListener('click', function(e){
-        if (e.target.closest('a, button')) return;
+        if (e.target.closest('a, button, input, label')) return;
         var card = e.target.closest('.tcb-mcard[data-ref]');
         if (card) openDetailCard(card.getAttribute('data-ref'));
       });
@@ -2829,7 +3504,7 @@ function tcb_render_foh_portal() {
             dates.push({ raw: o.pickup_raw, label: o.pickup_date });
           }
         });
-        dates.sort(function(a,b){ return a.raw.localeCompare(b.raw); });
+        dates.sort(function(a, b){ return a.raw.localeCompare(b.raw); });
 
         dateEl.innerHTML = '<option value="">All Pickup Dates</option>';
         dates.forEach(function(d){
@@ -2843,28 +3518,63 @@ function tcb_render_foh_portal() {
 
       function renderOrders() {
         syncTileHighlight();
-        var q = (searchEl.value || '').toLowerCase().trim();
+        var q       = (searchEl.value || '').toLowerCase().trim();
         var dFilter = dateEl.value;
         var sFilter = statusEl.value;
+        var sortBy  = sortEl ? sortEl.value : 'pickup';
 
-        var confirmedOrders = 0;
-        var confirmedSets   = 0;
+        var confirmedOrders = 0, confirmedSets = 0;
         var pendingOrders   = 0;
+        var onlineOrders    = 0, onlineSets = 0;
+        var posOrders       = 0, posSets = 0;
+        var preparedOrders  = 0, preparedSets = 0;
+        var pickedUpOrders  = 0, pickedUpSets = 0;
+
         allOrders.forEach(function(o){
+          var sets = parseInt(o.sets, 10) || 0;
           if (o.is_confirmed) {
             confirmedOrders++;
-            confirmedSets += parseInt(o.sets, 10) || 0;
+            confirmedSets += sets;
+            if (o.is_pos) {
+              posOrders++;
+              posSets += sets;
+            } else {
+              onlineOrders++;
+              onlineSets += sets;
+            }
+            if (o.is_prepared) {
+              preparedOrders++;
+              preparedSets += sets;
+            }
+            if (o.is_picked_up) {
+              pickedUpOrders++;
+              pickedUpSets += sets;
+            }
           } else if (o.is_pending) {
             pendingOrders++;
           }
         });
-        statOrders.textContent  = confirmedOrders;
-        statSets.textContent    = confirmedSets;
-        statPending.textContent = pendingOrders;
+
+        statConf.textContent      = confirmedOrders;
+        statConfSub.textContent   = confirmedSets + (confirmedSets === 1 ? ' total set' : ' total sets');
+        statPend.textContent      = pendingOrders;
+        statOnline.textContent    = onlineOrders;
+        statOnlineSub.textContent = onlineSets + (onlineSets === 1 ? ' set · Website' : ' sets · Website');
+        statPos.textContent       = posOrders;
+        statPosSub.textContent    = posSets + (posSets === 1 ? ' set · Counter' : ' sets · Counter');
+        statPrep.textContent      = preparedOrders;
+        statPrepSub.textContent   = preparedSets + ' / ' + confirmedSets + ' sets prepared';
+        statPick.textContent      = pickedUpOrders;
+        statPickSub.textContent   = pickedUpSets + ' / ' + confirmedSets + ' sets picked up';
 
         var filtered = allOrders.filter(function(o){
           if (sFilter === 'confirmed' && !o.is_confirmed) return false;
           if (sFilter === 'pending' && !o.is_pending) return false;
+          if (sFilter === 'online' && (!o.is_confirmed || o.is_pos)) return false;
+          if (sFilter === 'pos' && (!o.is_confirmed || !o.is_pos)) return false;
+          if (sFilter === 'prepared' && (!o.is_confirmed || !o.is_prepared)) return false;
+          if (sFilter === 'not_prepared' && (!o.is_confirmed || o.is_prepared)) return false;
+          if (sFilter === 'picked_up' && (!o.is_confirmed || !o.is_picked_up)) return false;
           if (sFilter === 'failed' && !o.is_failed) return false;
           if (dFilter && o.pickup_raw !== dFilter) return false;
           if (q) {
@@ -2874,40 +3584,92 @@ function tcb_render_foh_portal() {
           return true;
         });
 
+        // Sort: Chronological Pickup Schedule (default) or Newest Placed
+        filtered.sort(function(a, b){
+          if (sortBy === 'placed') {
+            return String(b.order_sort || '').localeCompare(String(a.order_sort || ''));
+          }
+          var cmp = String(a.pickup_sort || '').localeCompare(String(b.pickup_sort || ''));
+          if (cmp !== 0) return cmp;
+          return String(b.order_sort || '').localeCompare(String(a.order_sort || ''));
+        });
+
         showingEl.textContent = 'Showing ' + filtered.length + (filtered.length === 1 ? ' order' : ' orders');
+        var colSpan = fulfillmentEnabled ? 7 : 6;
 
         if (!filtered.length) {
-          tbody.innerHTML = '<tr><td colspan="6" class="tcb-foh-empty">No matching orders found.</td></tr>';
+          tbody.innerHTML = '<tr><td colspan="' + colSpan + '" class="tcb-foh-empty">No matching orders found.</td></tr>';
           mobileList.innerHTML = '<div class="tcb-foh-empty">No matching orders found.</div>';
           return;
         }
 
-        // Render Desktop Rows
+        // Option A Optimized Desktop Table Rows
         tbody.innerHTML = filtered.map(function(o){
-          var bClass = badgeClassFor(o);
-          var noteHtml = o.notes ? '<div class="tcb-note-box"><strong>Note:</strong> ' + esc(o.notes) + '</div>' : '';
+          var bClass     = badgeClassFor(o);
+          var noteHtml   = o.notes ? '<div class="tcb-note-box"><strong>Note:</strong> ' + esc(o.notes) + '</div>' : '';
           var phoneClean = String(o.customer_phone || '').replace(/[^+\d]/g, '');
-          var phoneLink = phoneClean ? '<a href="tel:' + esc(phoneClean) + '" style="color:#176b3b;font-weight:700;text-decoration:none;">' + esc(o.customer_phone) + '</a>' : esc(o.customer_phone);
-          var emailLine = o.customer_email ? '<br><small style="color:#5d655d;">' + esc(o.customer_email) + '</small>' : '';
-          var sourceTag = (o.order_source && o.order_source.indexOf('Manual') !== -1) ? '<br><span class="tcb-source-tag">' + esc(o.order_source) + '</span>' : '';
+          var phoneLink  = phoneClean
+            ? '<a href="tel:' + esc(phoneClean) + '" style="color:#176b3b;font-weight:700;text-decoration:none;white-space:nowrap;">' + esc(o.customer_phone) + '</a>'
+            : '<span style="white-space:nowrap;">' + esc(o.customer_phone) + '</span>';
+          var emailSpan  = o.customer_email ? '<span style="color:#5d655d;">' + esc(o.customer_email) + '</span>' : '';
+          var sourceTag  = o.is_pos ? '<span class="tcb-source-tag">POS</span>' : '';
+
+          var fulfillTd = '';
+          if (fulfillmentEnabled) {
+            if (o.is_confirmed) {
+              fulfillTd =
+                '<td><div class="tcb-foh-fulfill-stack">' +
+                  '<label class="tcb-foh-fulfill-lbl' + (o.is_prepared ? ' is-done' : '') + '">' +
+                    '<input type="checkbox" class="tcb-foh-fulfill-cb" data-order-id="' + esc(o.id) + '" data-field="prepared"' + (o.is_prepared ? ' checked' : '') + '>' +
+                    '<span>Prepared</span>' +
+                  '</label>' +
+                  '<label class="tcb-foh-fulfill-lbl' + (o.is_picked_up ? ' is-done' : '') + '">' +
+                    '<input type="checkbox" class="tcb-foh-fulfill-cb" data-order-id="' + esc(o.id) + '" data-field="picked_up"' + (o.is_picked_up ? ' checked' : '') + '>' +
+                    '<span>Picked Up</span>' +
+                  '</label>' +
+                '</div></td>';
+            } else {
+              fulfillTd = '<td style="color:#a7aaad;">&mdash;</td>';
+            }
+          }
 
           return '<tr class="tcb-foh-row" data-ref="' + esc(o.order_ref) + '" title="Click to open order card">' +
-            '<td><strong style="color:#176b3b;font-size:15px;">' + esc(o.pickup_date) + '</strong><br><span style="font-weight:700;">' + esc(o.pickup_time) + '</span></td>' +
-            '<td><strong>' + esc(o.order_ref) + '</strong>' + sourceTag + '<br><span style="color:#5d655d;">' + esc(o.item_name) + '</span><br><small style="color:#888;">Placed: ' + esc(o.order_date) + '</small></td>' +
-            '<td><strong>' + esc(o.customer_name) + '</strong><br>' + phoneLink + emailLine + noteHtml + '</td>' +
-            '<td><strong style="font-size:17px;">' + esc(o.sets) + '</strong></td>' +
-            '<td><strong>AED ' + esc(o.amount) + '</strong>' + (o.promo_code ? '<br><small style="color:#176b3b;">Code: ' + esc(o.promo_code) + '</small>' : '') + '</td>' +
-            '<td><span class="tcb-badge ' + bClass + '">' + esc(o.status) + '</span></td>' +
+            '<td class="tcb-t-nowrap">' +
+              '<span class="tcb-t-pickup-date">' + esc(o.pickup_short_date) + '</span>' +
+              '<span class="tcb-t-pickup-time">' + esc(o.pickup_time) + '</span>' +
+            '</td>' +
+            '<td>' +
+              '<span class="tcb-t-ref">' + esc(o.order_ref) + '</span>' + sourceTag +
+              '<span class="tcb-t-item">' + esc(o.item_name) + '</span>' +
+              '<span class="tcb-t-placed">Placed ' + esc(o.order_date) + '</span>' +
+            '</td>' +
+            '<td>' +
+              '<div class="tcb-t-guest">' + esc(o.customer_name) + '</div>' +
+              '<div class="tcb-t-contact">' + phoneLink + emailSpan + '</div>' +
+              noteHtml +
+            '</td>' +
+            '<td style="text-align:center;"><span class="tcb-t-qty">' + esc(o.sets) + '</span></td>' +
+            '<td class="tcb-t-nowrap">' +
+              '<span class="tcb-t-price">AED ' + esc(o.amount) + '</span>' +
+              (o.promo_code ? '<br><small style="color:#176b3b;font-weight:700;">' + esc(o.promo_code) + '</small>' : '') +
+            '</td>' +
+            fulfillTd +
+            '<td class="tcb-t-nowrap">' +
+              '<div class="tcb-t-status-wrap">' +
+                '<span class="tcb-badge ' + bClass + '">' + esc(o.compact_status) + '</span>' +
+                '<span class="tcb-t-chev" aria-hidden="true">&rsaquo;</span>' +
+              '</div>' +
+            '</td>' +
           '</tr>';
         }).join('');
 
-        // Render Mobile Order Cards
+        // Mobile Order Cards
         mobileList.innerHTML = filtered.map(function(o){
-          var bClass = badgeClassFor(o);
+          var bClass     = badgeClassFor(o);
           var phoneClean = String(o.customer_phone || '').replace(/[^+\d]/g, '');
-          var waNum = formatWaPhone(o.customer_phone);
-          var sourceTag = (o.order_source && o.order_source.indexOf('Manual') !== -1) ? ' &middot; <span class="tcb-source-tag" style="margin-top:0;">' + esc(o.order_source) + '</span>' : '';
-          var noteHtml = o.notes ? '<div class="tcb-note-box" style="margin-bottom:10px;"><strong>Note:</strong> ' + esc(o.notes) + '</div>' : '';
+          var waNum      = formatWaPhone(o.customer_phone);
+          var sourceTag  = o.is_pos ? ' &middot; <span class="tcb-source-tag" style="margin-left:0;">POS</span>' : '';
+          var noteHtml   = o.notes ? '<div class="tcb-note-box" style="margin-bottom:10px;"><strong>Note:</strong> ' + esc(o.notes) + '</div>' : '';
 
           var quickBtns = '';
           if (phoneClean) {
@@ -2917,16 +3679,32 @@ function tcb_render_foh_portal() {
             quickBtns += '<a class="tcb-mcard-pill-btn tcb-mcard-pill-btn--wa" href="https://wa.me/' + esc(waNum) + '" target="_blank" rel="noopener noreferrer">WhatsApp</a>';
           }
 
+          var fulfillPills = '';
+          if (fulfillmentEnabled && o.is_confirmed) {
+            fulfillPills =
+              '<div class="tcb-mcard-fulfill">' +
+                '<label class="tcb-mcard-check-pill' + (o.is_prepared ? ' is-done' : '') + '">' +
+                  '<input type="checkbox" class="tcb-foh-fulfill-cb" data-order-id="' + esc(o.id) + '" data-field="prepared"' + (o.is_prepared ? ' checked' : '') + '>' +
+                  '<span>Prepared</span>' +
+                '</label>' +
+                '<label class="tcb-mcard-check-pill' + (o.is_picked_up ? ' is-done' : '') + '">' +
+                  '<input type="checkbox" class="tcb-foh-fulfill-cb" data-order-id="' + esc(o.id) + '" data-field="picked_up"' + (o.is_picked_up ? ' checked' : '') + '>' +
+                  '<span>Picked Up</span>' +
+                '</label>' +
+              '</div>';
+          }
+
           return '<div class="tcb-mcard" data-ref="' + esc(o.order_ref) + '">' +
             '<div class="tcb-mcard-top">' +
-              '<div class="tcb-mcard-pickup"><strong>' + esc(o.pickup_date) + '</strong><span>' + esc(o.pickup_time) + '</span></div>' +
-              '<div class="tcb-mcard-right"><span class="tcb-mcard-qty">' + esc(o.sets) + (o.sets === 1 ? ' Set' : ' Sets') + '</span><br><span class="tcb-badge ' + bClass + '">' + esc(o.status) + '</span></div>' +
+              '<div class="tcb-mcard-pickup"><strong>' + esc(o.pickup_short_date) + '</strong><span>' + esc(o.pickup_time) + '</span></div>' +
+              '<div class="tcb-mcard-right"><span class="tcb-mcard-qty">' + esc(o.sets) + (o.sets === 1 ? ' Set' : ' Sets') + '</span><br><span class="tcb-badge ' + bClass + '">' + esc(o.compact_status) + '</span></div>' +
             '</div>' +
             '<div class="tcb-mcard-guest">' + esc(o.customer_name) + '</div>' +
             '<div class="tcb-mcard-sub"><strong>' + esc(o.order_ref) + '</strong> &middot; ' + esc(o.item_name) + sourceTag + '</div>' +
             (quickBtns ? '<div class="tcb-mcard-actions">' + quickBtns + '</div>' : '') +
+            fulfillPills +
             noteHtml +
-            '<div class="tcb-mcard-foot"><strong>AED ' + esc(o.amount) + '</strong><span class="tcb-mcard-tap">View details &rarr;</span></div>' +
+            '<div class="tcb-mcard-foot"><strong class="tcb-t-tabular">AED ' + esc(o.amount) + '</strong><span class="tcb-mcard-tap">View details &rarr;</span></div>' +
           '</div>';
         }).join('');
       }
@@ -2951,20 +3729,27 @@ function tcb_render_foh_portal() {
 
             if (res.success) {
               sessionStorage.setItem(storageKey, res.data.token);
-              writeNonce = res.data.write_nonce || '';
-              allOrders = res.data.orders || [];
-              ordersByRef = {};
-              allOrders.forEach(function(o){ ordersByRef[o.order_ref] = o; });
+              writeNonce         = res.data.write_nonce || '';
+              showChannelTiles   = (res.data.show_channel_tiles !== false);
+              fulfillmentEnabled = (res.data.fulfillment_enabled === true);
+              allOrders          = res.data.orders || [];
+              ordersByRef        = {};
+              ordersById         = {};
+              allOrders.forEach(function(o){
+                ordersByRef[o.order_ref] = o;
+                ordersById[o.id]         = o;
+              });
               syncedEl.textContent = 'Last synced: ' + res.data.synced;
               lockBox.style.display = 'none';
-              appBox.style.display = 'block';
+              appBox.style.display  = 'block';
+              applyPortalSettings();
               populateDateFilter();
               renderOrders();
             } else {
               sessionStorage.removeItem(storageKey);
               writeNonce = '';
               lockBox.style.display = 'block';
-              appBox.style.display = 'none';
+              appBox.style.display  = 'none';
               if (!isAuto) errEl.textContent = res.data || 'Incorrect PIN.';
             }
           })
@@ -2983,7 +3768,7 @@ function tcb_render_foh_portal() {
         if (!tok) {
           closeAddModal();
           lockBox.style.display = 'block';
-          appBox.style.display = 'none';
+          appBox.style.display  = 'none';
           return;
         }
 
@@ -3004,10 +3789,10 @@ function tcb_render_foh_portal() {
 
             if (res.success) {
               addForm.reset();
-              document.getElementById('tcb-f-item').value = 'Turkey Takeaway 2026';
-              document.getElementById('tcb-f-sets').value = '1';
+              document.getElementById('tcb-f-item').value   = 'Turkey Takeaway 2026';
+              document.getElementById('tcb-f-sets').value   = '1';
               document.getElementById('tcb-f-amount').value = '600.00';
-              document.getElementById('tcb-f-date').value = '2026-12-24';
+              document.getElementById('tcb-f-date').value   = '2026-12-24';
               closeAddModal();
               showToast(res.data.message || 'Counter order added.');
               fetchOrders({ token: tok }, true);
@@ -3041,13 +3826,14 @@ function tcb_render_foh_portal() {
         errEl.textContent = '';
         closeAddModal();
         closeDetailCard();
-        appBox.style.display = 'none';
+        appBox.style.display  = 'none';
         lockBox.style.display = 'block';
       });
 
       searchEl.addEventListener('input', renderOrders);
       dateEl.addEventListener('change', renderOrders);
       statusEl.addEventListener('change', renderOrders);
+      if (sortEl) sortEl.addEventListener('change', renderOrders);
 
       var savedToken = sessionStorage.getItem(storageKey);
       if (savedToken) {
