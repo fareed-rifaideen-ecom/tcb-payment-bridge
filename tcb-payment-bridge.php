@@ -477,11 +477,15 @@ function tcb_render_order_dashboard() {
       .tcb-adm-sort a.is-current { background:#176b3b; border-color:#176b3b; color:#fff; }
 
       /* Option A Clean Admin Table */
-      .tcb-adm-table { border-collapse:collapse; border:1px solid #dcdcde; background:#fff; border-radius:8px; overflow:hidden; }
+      .tcb-adm-table { border-collapse:collapse; border:1px solid #dcdcde; background:#fff; border-radius:8px; overflow:hidden; table-layout:fixed; }
       .tcb-adm-table thead th { background:#f7faf4; color:#176b3b; font-size:11px; font-weight:800; text-transform:uppercase; letter-spacing:.05em; border-bottom:1px solid #dcdcde; padding:10px 12px; }
-      .tcb-adm-table tbody td { padding:11px 12px; vertical-align:top; border-bottom:1px solid #eef2ec; line-height:1.38; }
-      .tcb-order-row { cursor:pointer; }
+      .tcb-adm-table tbody tr.tcb-order-row { cursor:pointer; height:86px; }
+      .tcb-adm-table tbody td { padding:10px 12px; vertical-align:middle; border-bottom:1px solid #eef2ec; line-height:1.35; overflow:hidden; }
       .tcb-order-row:hover td { background:#f5faf0 !important; }
+      .tcb-adm-guest { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+      .tcb-adm-contact { display:flex; align-items:center; gap:8px; margin-top:2px; overflow:hidden; }
+      .tcb-adm-email { font-size:12px; color:#50575e; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; }
+      .tcb-adm-note { margin-top:4px; padding:3px 8px; background:#fffbeb; border-left:3px solid #d97706; border-radius:4px; font-size:11px; color:#78350f; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
       .tcb-nowrap { white-space:nowrap; }
       .tcb-tabular { font-variant-numeric:tabular-nums; }
       .tcb-qty-pill { display:inline-flex; align-items:center; justify-content:center; min-width:26px; height:24px; padding:0 7px; border-radius:999px; background:#edf7df; color:#176b3b; font-weight:800; font-size:13px; }
@@ -757,14 +761,16 @@ function tcb_render_order_dashboard() {
                                 </div>
                             </td>
                             <td>
-                                <strong><?php echo esc_html($row->customer_name); ?></strong><br>
-                                <span style="color:#176b3b; font-weight:600;"><?php echo esc_html($row->customer_phone); ?></span>
-                                <?php if (!empty($row->customer_email)) : ?>
-                                    <br><a href="mailto:<?php echo esc_attr($row->customer_email); ?>" style="font-size:12px; color:#50575e;"><?php echo esc_html($row->customer_email); ?></a>
-                                <?php endif; ?>
+                                <div class="tcb-adm-guest"><strong><?php echo esc_html($row->customer_name); ?></strong></div>
+                                <div class="tcb-adm-contact">
+                                    <span style="color:#176b3b; font-weight:600; white-space:nowrap;"><?php echo esc_html($row->customer_phone); ?></span>
+                                    <?php if (!empty($row->customer_email)) : ?>
+                                        <a class="tcb-adm-email" href="mailto:<?php echo esc_attr($row->customer_email); ?>" title="<?php echo esc_attr($row->customer_email); ?>"><?php echo esc_html($row->customer_email); ?></a>
+                                    <?php endif; ?>
+                                </div>
                                 <?php if (!empty($row->notes)) : ?>
-                                    <div style="margin-top:5px; padding:5px 8px; background:#fffbeb; border-left:3px solid #d97706; border-radius:4px; font-size:11px; color:#78350f;">
-                                        <strong>Note:</strong> <?php echo esc_html(wp_trim_words($row->notes, 16)); ?>
+                                    <div class="tcb-adm-note" title="<?php echo esc_attr($row->notes); ?>">
+                                        <strong>Note:</strong> <?php echo esc_html($row->notes); ?>
                                     </div>
                                 <?php endif; ?>
                             </td>
@@ -2865,30 +2871,9 @@ function tcb_render_foh_portal() {
       #tcb-foh-root button.tcb-foh-stat--indigo:focus-visible,
       #tcb-foh-root button.tcb-foh-stat--indigo.is-active { background:#e0e7ff !important; border-color:#4338ca !important; }
       #tcb-foh-root button.tcb-foh-stat--indigo.is-active { box-shadow:0 0 0 3px rgba(67,56,202,.16) !important; }
-
-      #tcb-foh-root button.tcb-foh-stat--emerald { background:#ecfdf5 !important; border-color:#a7f3d0 !important; }
-      #tcb-foh-root button.tcb-foh-stat--emerald:hover,
-      #tcb-foh-root button.tcb-foh-stat--emerald:focus-visible,
-      #tcb-foh-root button.tcb-foh-stat--emerald.is-active { background:#d1fae5 !important; border-color:#047857 !important; }
-      #tcb-foh-root button.tcb-foh-stat--emerald.is-active { box-shadow:0 0 0 3px rgba(4,120,87,.16) !important; }
-
-      #tcb-foh-root button.tcb-foh-stat .tcb-foh-stat__label { display:block !important; font-size:11px !important; font-weight:800 !important; text-transform:uppercase !important; letter-spacing:.07em !important; color:#176b3b !important; }
-      #tcb-foh-root button.tcb-foh-stat--amber .tcb-foh-stat__label   { color:#b45309 !important; }
-      #tcb-foh-root button.tcb-foh-stat--teal .tcb-foh-stat__label    { color:#0f766e !important; }
-      #tcb-foh-root button.tcb-foh-stat--blue .tcb-foh-stat__label    { color:#0369a1 !important; }
-      #tcb-foh-root button.tcb-foh-stat--indigo .tcb-foh-stat__label  { color:#4338ca !important; }
-      #tcb-foh-root button.tcb-foh-stat--emerald .tcb-foh-stat__label { color:#047857 !important; }
-      #tcb-foh-root button.tcb-foh-stat .tcb-foh-stat__val { display:block !important; font-size:26px !important; font-weight:800 !important; margin-top:4px !important; color:#272329 !important; line-height:1.1 !important; font-variant-numeric:tabular-nums !important; }
-      #tcb-foh-root button.tcb-foh-stat .tcb-foh-stat__sub { display:block !important; font-size:12px !important; font-weight:500 !important; text-transform:none !important; letter-spacing:normal !important; color:#5d655d !important; margin-top:3px !important; }
-
-      .tcb-foh-controls { display:grid; grid-template-columns:1.3fr .9fr 1fr .9fr; gap:10px; margin-bottom:10px; }
-      .tcb-foh-field { width:100%; padding:10px 13px; border:1px solid var(--line); border-radius:10px; font:inherit; font-size:13.5px; background:#fff; color:var(--ink); }
-      .tcb-foh-field:focus { border-color:var(--g); outline:2px solid rgba(118,200,75,.35); }
-      .tcb-foh-meta-row { display:flex; justify-content:space-between; align-items:center; font-size:12px; color:var(--mut); margin-bottom:10px; padding:0 2px; }
-
-      /* Option A Optimized Desktop Table (Theme-Isolated, Zero Vertical Gridlines, No Wrapping) */
+      /* Option A Optimized Desktop Table (Theme-Isolated, Zero Vertical Gridlines, Uniform Row Heights) */
       .tcb-foh-table-wrap { overflow-x:auto; border:1px solid var(--line); border-radius:14px; background:#fff; }
-      #tcb-foh-root table.tcb-foh-table { width:100% !important; border-collapse:collapse !important; border:0 !important; margin:0 !important; font-size:13.5px !important; line-height:1.38 !important; min-width:820px; }
+      #tcb-foh-root table.tcb-foh-table { width:100% !important; table-layout:fixed !important; border-collapse:collapse !important; border:0 !important; margin:0 !important; font-size:13.5px !important; line-height:1.35 !important; min-width:940px; }
       #tcb-foh-root table.tcb-foh-table thead th {
         position:sticky; top:0; z-index:2;
         background:#f7faf4 !important;
@@ -2903,28 +2888,49 @@ function tcb_render_foh_portal() {
         border-bottom:1px solid rgba(39,35,41,.14) !important;
         white-space:nowrap !important;
       }
+      /* Balanced 6-column widths (Fulfillment hidden) */
+      #tcb-foh-root table.tcb-foh-table th.tcb-col-pickup   { width:13%; }
+      #tcb-foh-root table.tcb-foh-table th.tcb-col-order    { width:22%; }
+      #tcb-foh-root table.tcb-foh-table th.tcb-col-customer { width:34%; }
+      #tcb-foh-root table.tcb-foh-table th.tcb-col-qty      { width:6%; text-align:center !important; }
+      #tcb-foh-root table.tcb-foh-table th.tcb-col-total    { width:12%; }
+      #tcb-foh-root table.tcb-foh-table th.tcb-col-fulfill  { width:10%; }
+      #tcb-foh-root table.tcb-foh-table th.tcb-col-status   { width:13%; }
+      /* Balanced 7-column widths (Fulfillment visible) */
+      #tcb-foh-root table.tcb-foh-table.tcb-foh-table--has-fulfill th.tcb-col-pickup   { width:12%; }
+      #tcb-foh-root table.tcb-foh-table.tcb-foh-table--has-fulfill th.tcb-col-order    { width:20%; }
+      #tcb-foh-root table.tcb-foh-table.tcb-foh-table--has-fulfill th.tcb-col-customer { width:29%; }
+      #tcb-foh-root table.tcb-foh-table.tcb-foh-table--has-fulfill th.tcb-col-qty      { width:6%; }
+      #tcb-foh-root table.tcb-foh-table.tcb-foh-table--has-fulfill th.tcb-col-total    { width:11%; }
+      #tcb-foh-root table.tcb-foh-table.tcb-foh-table--has-fulfill th.tcb-col-fulfill  { width:10%; }
+      #tcb-foh-root table.tcb-foh-table.tcb-foh-table--has-fulfill th.tcb-col-status   { width:12%; }
+
+      #tcb-foh-root table.tcb-foh-table tbody tr.tcb-foh-row { cursor:pointer; height:84px !important; transition:background-color .12s ease; }
       #tcb-foh-root table.tcb-foh-table tbody td {
-        padding:11px 14px !important;
+        padding:10px 14px !important;
         border:0 !important;
         border-bottom:1px solid #edf1ea !important;
-        vertical-align:top !important;
-        line-height:1.38 !important;
+        vertical-align:middle !important;
+        line-height:1.35 !important;
         color:#272329 !important;
         background:transparent !important;
+        overflow:hidden !important;
       }
       #tcb-foh-root table.tcb-foh-table tbody tr:last-child td { border-bottom:0 !important; }
-      #tcb-foh-root table.tcb-foh-table tbody tr.tcb-foh-row { cursor:pointer; transition:background-color .12s ease; }
       #tcb-foh-root table.tcb-foh-table tbody tr.tcb-foh-row:hover td { background:#f5faf0 !important; }
 
       .tcb-t-nowrap { white-space:nowrap !important; }
       .tcb-t-tabular { font-variant-numeric:tabular-nums !important; }
       .tcb-t-pickup-date { display:block; color:#176b3b; font-weight:800; font-size:14px; white-space:nowrap; }
       .tcb-t-pickup-time { display:inline-block; margin-top:3px; padding:2px 8px; border-radius:6px; background:#f2f6ef; color:#272329; font-weight:700; font-size:12px; white-space:nowrap; }
+      .tcb-t-ref-line { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
       .tcb-t-ref { font-weight:800; color:#272329; font-size:13.5px; white-space:nowrap; }
-      .tcb-t-item { display:block; color:#5d655d; font-size:12.5px; margin-top:2px; }
+      .tcb-t-item { display:block; color:#5d655d; font-size:12.5px; margin-top:2px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
       .tcb-t-placed { display:block; color:#8b928b; font-size:11.5px; margin-top:2px; white-space:nowrap; }
-      .tcb-t-guest { font-weight:800; color:#272329; font-size:14px; }
-      .tcb-t-contact { display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; margin-top:3px; font-size:12.5px; }
+      .tcb-t-guest { font-weight:800; color:#272329; font-size:14px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+      .tcb-t-contact { display:flex; flex-wrap:nowrap; align-items:center; gap:8px; margin-top:3px; font-size:12.5px; overflow:hidden; }
+      .tcb-t-email { color:#5d655d; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; }
+      #tcb-foh-root table.tcb-foh-table .tcb-note-box { margin-top:4px; padding:3px 8px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:100%; }
       .tcb-t-qty { display:inline-flex; align-items:center; justify-content:center; min-width:28px; height:26px; padding:0 8px; border-radius:999px; background:#edf7df; color:#176b3b; font-weight:800; font-size:13px; }
       .tcb-t-price { font-weight:800; color:#272329; font-size:14px; white-space:nowrap; font-variant-numeric:tabular-nums; }
       .tcb-t-status-wrap { display:flex; align-items:center; justify-content:space-between; gap:8px; white-space:nowrap; }
@@ -3153,16 +3159,16 @@ function tcb_render_foh_portal() {
 
         <!-- Option A Optimized Desktop Table View -->
         <div class="tcb-foh-table-wrap">
-          <table class="tcb-foh-table">
+          <table class="tcb-foh-table" id="tcb-foh-table">
             <thead>
               <tr>
-                <th style="width:13%;">Pickup</th>
-                <th style="width:21%;">Order &amp; Item</th>
-                <th style="width:32%;">Customer &amp; Contact</th>
-                <th style="width:7%; text-align:center;">Qty</th>
-                <th style="width:12%;">Total</th>
-                <th id="tcb-foh-th-fulfill" style="width:12%; display:none;">Fulfillment</th>
-                <th style="width:15%;">Status</th>
+                <th class="tcb-col-pickup">Pickup</th>
+                <th class="tcb-col-order">Order &amp; Item</th>
+                <th class="tcb-col-customer">Customer &amp; Contact</th>
+                <th class="tcb-col-qty">Qty</th>
+                <th class="tcb-col-total">Total</th>
+                <th class="tcb-col-fulfill" id="tcb-foh-th-fulfill" style="display:none;">Fulfillment</th>
+                <th class="tcb-col-status">Status</th>
               </tr>
             </thead>
             <tbody id="tcb-foh-tbody"></tbody>
@@ -3290,6 +3296,7 @@ function tcb_render_foh_portal() {
       var toastEl    = document.getElementById('tcb-foh-toast');
 
       var statsWrap  = document.getElementById('tcb-foh-stats');
+      var fohTable   = document.getElementById('tcb-foh-table');
       var tbody      = document.getElementById('tcb-foh-tbody');
       var thFulfill  = document.getElementById('tcb-foh-th-fulfill');
       var mobileList = document.getElementById('tcb-foh-mobile-list');
@@ -3402,6 +3409,9 @@ function tcb_render_foh_portal() {
         statsWrap.classList.add('tcb-foh-stats--' + count);
 
         thFulfill.style.display = fulfillmentEnabled ? '' : 'none';
+        if (fohTable) {
+          fohTable.classList.toggle('tcb-foh-table--has-fulfill', fulfillmentEnabled);
+        }
 
         // Sync dropdown options with enabled features
         ['online', 'pos'].forEach(function(val){
@@ -3811,12 +3821,12 @@ function tcb_render_foh_portal() {
         // Option A Optimized Desktop Table Rows
         tbody.innerHTML = filtered.map(function(o){
           var bClass     = badgeClassFor(o);
-          var noteHtml   = o.notes ? '<div class="tcb-note-box"><strong>Note:</strong> ' + esc(o.notes) + '</div>' : '';
+          var noteHtml   = o.notes ? '<div class="tcb-note-box" title="' + esc(o.notes) + '"><strong>Note:</strong> ' + esc(o.notes) + '</div>' : '';
           var phoneClean = String(o.customer_phone || '').replace(/[^+\d]/g, '');
           var phoneLink  = phoneClean
-            ? '<a href="tel:' + esc(phoneClean) + '" style="color:#176b3b;font-weight:700;text-decoration:none;white-space:nowrap;">' + esc(o.customer_phone) + '</a>'
-            : '<span style="white-space:nowrap;">' + esc(o.customer_phone) + '</span>';
-          var emailSpan  = o.customer_email ? '<span style="color:#5d655d;">' + esc(o.customer_email) + '</span>' : '';
+            ? '<a href="tel:' + esc(phoneClean) + '" style="color:#176b3b;font-weight:700;text-decoration:none;white-space:nowrap;flex-shrink:0;">' + esc(o.customer_phone) + '</a>'
+            : '<span style="white-space:nowrap;flex-shrink:0;">' + esc(o.customer_phone) + '</span>';
+          var emailSpan  = o.customer_email ? '<span class="tcb-t-email" title="' + esc(o.customer_email) + '">' + esc(o.customer_email) + '</span>' : '';
           var sourceTag  = o.is_pos ? '<span class="tcb-source-tag">POS</span>' : '';
 
           var fulfillTd = '';
@@ -3844,12 +3854,12 @@ function tcb_render_foh_portal() {
               '<span class="tcb-t-pickup-time">' + esc(o.pickup_time) + '</span>' +
             '</td>' +
             '<td>' +
-              '<span class="tcb-t-ref">' + esc(o.order_ref) + '</span>' + sourceTag +
-              '<span class="tcb-t-item">' + esc(o.item_name) + '</span>' +
+              '<div class="tcb-t-ref-line"><span class="tcb-t-ref">' + esc(o.order_ref) + '</span>' + sourceTag + '</div>' +
+              '<span class="tcb-t-item" title="' + esc(o.item_name) + '">' + esc(o.item_name) + '</span>' +
               '<span class="tcb-t-placed">Placed ' + esc(o.order_date) + '</span>' +
             '</td>' +
             '<td>' +
-              '<div class="tcb-t-guest">' + esc(o.customer_name) + '</div>' +
+              '<div class="tcb-t-guest" title="' + esc(o.customer_name) + '">' + esc(o.customer_name) + '</div>' +
               '<div class="tcb-t-contact">' + phoneLink + emailSpan + '</div>' +
               noteHtml +
             '</td>' +
