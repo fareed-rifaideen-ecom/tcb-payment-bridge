@@ -2,8 +2,8 @@
 /*
 Plugin Name: TCB Custom Checkout Bridge
 Plugin URI: https://github.com/fareed-rifaideen-ecom/tcb-payment-bridge
-Description: Custom checkout bridge with dynamic pricing, CSV exports, Trash/Restore, manual counter entry, Option A optimized order tables, interactive detail cards, Prepared & Picked Up tracking, channel & fulfillment tile toggles, branded HTML emails, mobile-optimized PIN-protected FOH portal, and deadline enforcement.
-Version: 6.7
+Description: Custom checkout bridge with dynamic pricing, CSV exports, Trash/Restore, manual counter entry, Option A optimized order tables, interactive detail cards, Prepared & Picked Up tracking, channel & fulfillment tile toggles, private post-deadline booking link, branded HTML emails, mobile-optimized PIN-protected FOH portal, and deadline enforcement.
+Version: 6.8
 Author: Fareed M Rifaideen
 */
 
@@ -1334,17 +1334,20 @@ function tcb_handle_delete_order_permanent() {
 // ==========================================
 function tcb_get_email_defaults() {
     return array(
-        'logo_url'         => '',
-        'logo_width'       => 160,
-        'from_name'        => 'The Cycle Bistro',
-        'from_email'       => 'foh@thecyclebistro.com',
-        'reply_to'         => 'foh@thecyclebistro.com',
-        'admin_emails'     => 'fareed@thecyclehub.com, marketing@thecyclehub.com',
-        'admin_subject'    => 'New Order Confirmed - {order_ref} ({pickup_date} at {pickup_time})',
-        'admin_body'       => "<p>A new catering order has been confirmed and paid.</p>\n{order_details_table}\n<p><strong>Customer Notes:</strong><br>{notes}</p>",
-        'customer_subject' => 'Your Order is Confirmed - {item_name} ({order_ref})',
-        'customer_body'    => "<p>Hi {customer_name},</p>\n<p>Thank you for ordering with The Cycle Bistro. Your payment has been received and your reservation is confirmed.</p>\n{order_details_table}\n<p><strong>Your Notes:</strong><br>{notes}</p>\n<p>If you need to adjust your pickup slot or have any questions about allergens, please reply to this email and our Front of House team will assist you.</p>\n<p>Warm regards,<br><strong>The Cycle Bistro Team</strong></p>",
-        'foh_pin'          => '2026',
+        'logo_url'             => '',
+        'logo_width'           => 160,
+        'from_name'            => 'The Cycle Bistro',
+        'from_email'           => 'foh@thecyclebistro.com',
+        'reply_to'             => 'foh@thecyclebistro.com',
+        'admin_emails'         => 'fareed@thecyclehub.com, marketing@thecyclehub.com',
+        'admin_subject'        => 'New Order Confirmed - {order_ref} ({pickup_date} at {pickup_time})',
+        'admin_body'           => "<p>A new catering order has been confirmed and paid.</p>\n{order_details_table}\n<p><strong>Customer Notes:</strong><br>{notes}</p>",
+        'customer_subject'     => 'Your Order is Confirmed - {item_name} ({order_ref})',
+        'customer_body'        => "<p>Hi {customer_name},</p>\n<p>Thank you for ordering with The Cycle Bistro. Your payment has been received and your reservation is confirmed.</p>\n{order_details_table}\n<p><strong>Your Notes:</strong><br>{notes}</p>\n<p>If you need to adjust your pickup slot or have any questions about allergens, please reply to this email and our Front of House team will assist you.</p>\n<p>Warm regards,<br><strong>The Cycle Bistro Team</strong></p>",
+        'foh_pin'              => '2026',
+        'late_access_key'      => 'TCB26FOH',
+        'late_access_url'      => 'https://thecyclebistro.com/whole-roasted-turkey-set-menu-in-dubai-for-christmas-2026/',
+        'late_min_pickup_date' => '2026-12-24',
     );
 }
 
@@ -1355,6 +1358,51 @@ function tcb_sanitize_checkbox($val) {
 function tcb_sanitize_pin($val) {
     $clean = preg_replace('/[^a-zA-Z0-9]/', '', (string) $val);
     return !empty($clean) ? $clean : '2026';
+}
+
+function tcb_sanitize_access_key($val) {
+    $clean = preg_replace('/[^a-zA-Z0-9_-]/', '', (string) $val);
+    return !empty($clean) ? $clean : 'TCB26FOH';
+}
+
+function tcb_sanitize_pickup_date($val) {
+    $str = trim((string) $val);
+    if (preg_match('/^\d{4}-\d{2}-\d{2}$/', $str)) {
+        if ($str < '2026-12-24') { return '2026-12-24'; }
+        if ($str > '2026-12-31') { return '2026-12-31'; }
+        return $str;
+    }
+    return '2026-12-24';
+}
+
+function tcb_get_late_access_config() {
+    $defaults = tcb_get_email_defaults();
+    $enabled  = (get_option('tcb_enable_late_access', 'no') === 'yes');
+    $key      = tcb_sanitize_access_key(get_option('tcb_late_access_key', $defaults['late_access_key']));
+    $base_url = esc_url_raw(get_option('tcb_late_access_url', $defaults['late_access_url']));
+    if (empty($base_url)) {
+        $base_url = $defaults['late_access_url'];
+    }
+    $min_date  = tcb_sanitize_pickup_date(get_option('tcb_late_min_pickup_date', $defaults['late_min_pickup_date']));
+    $share_url = add_query_arg('access', rawurlencode($key), $base_url) . '#order';
+
+    return array(
+        'enabled'         => $enabled,
+        'key'             => $key,
+        'base_url'        => $base_url,
+        'min_pickup_date' => $min_date,
+        'max_pickup_date' => '2026-12-31',
+        'share_url'       => $share_url,
+    );
+}
+
+function tcb_is_valid_late_access_key($submitted_key) {
+    $cfg       = tcb_get_late_access_config();
+    $submitted = trim((string) $submitted_key);
+    if (!$cfg['enabled'] || empty($cfg['key']) || empty($submitted)) {
+        return false;
+    }
+    return hash_equals($cfg['key'], $submitted);
 }
 
 function tcb_sanitize_logo_width($val) {
@@ -1371,6 +1419,11 @@ function tcb_register_settings() {
     register_setting('tcb_settings_group', 'tcb_foh_portal_pin', array('sanitize_callback' => 'tcb_sanitize_pin'));
     register_setting('tcb_settings_group', 'tcb_enable_foh_channel_tiles', array('sanitize_callback' => 'tcb_sanitize_checkbox'));
     register_setting('tcb_settings_group', 'tcb_enable_foh_fulfillment', array('sanitize_callback' => 'tcb_sanitize_checkbox'));
+
+    register_setting('tcb_settings_group', 'tcb_enable_late_access', array('sanitize_callback' => 'tcb_sanitize_checkbox'));
+    register_setting('tcb_settings_group', 'tcb_late_access_key', array('sanitize_callback' => 'tcb_sanitize_access_key'));
+    register_setting('tcb_settings_group', 'tcb_late_access_url', array('sanitize_callback' => 'esc_url_raw'));
+    register_setting('tcb_settings_group', 'tcb_late_min_pickup_date', array('sanitize_callback' => 'tcb_sanitize_pickup_date'));
 
     register_setting('tcb_settings_group', 'tcb_email_logo_url', array('sanitize_callback' => 'esc_url_raw'));
     register_setting('tcb_settings_group', 'tcb_email_logo_width', array('sanitize_callback' => 'tcb_sanitize_logo_width'));
@@ -1395,6 +1448,7 @@ function tcb_render_settings_page() {
     $foh_pin             = get_option('tcb_foh_portal_pin', $defaults['foh_pin']);
     $foh_channel_tiles   = get_option('tcb_enable_foh_channel_tiles', 'yes');
     $foh_fulfillment     = get_option('tcb_enable_foh_fulfillment', 'no');
+    $late_cfg            = tcb_get_late_access_config();
 
     $logo_url         = get_option('tcb_email_logo_url', $defaults['logo_url']);
     $logo_width       = (int) get_option('tcb_email_logo_width', $defaults['logo_width']);
@@ -1485,6 +1539,52 @@ function tcb_render_settings_page() {
                         <input type="checkbox" name="tcb_enable_foh_fulfillment" id="tcb_enable_foh_fulfillment" value="yes" <?php checked($foh_fulfillment, 'yes'); ?> />
                         <label for="tcb_enable_foh_fulfillment">Show the <strong>Prepared</strong> and <strong>Picked Up</strong> tiles and checkboxes on the frontend FOH portal.</label>
                         <p class="description">Off by default on the frontend. Always stays visible in the WordPress Admin dashboard. Takes effect on the FOH page immediately after clicking Refresh.</p>
+                    </td>
+                </tr>
+            </table>
+
+            <hr />
+            <h2 class="title">Extended Booking Link (Post-Deadline Customer Access)</h2>
+            <p class="description">Allow FOH staff to share a private link with approved customers so they can still place an order after the public December 22 deadline closes.</p>
+            <table class="form-table">
+                <tr valign="top">
+                    <th scope="row">Enable Extended Booking Link</th>
+                    <td>
+                        <input type="checkbox" name="tcb_enable_late_access" id="tcb_enable_late_access" value="yes" <?php checked($late_cfg['enabled'], true); ?> />
+                        <label for="tcb_enable_late_access">Allow orders via the private access link after the public deadline.</label>
+                        <p class="description">Uncheck and save at any time to immediately deactivate all shared customer links.</p>
+                    </td>
+                </tr>
+                <tr valign="top">
+                    <th scope="row"><label for="tcb_late_access_key">Private Access Key</label></th>
+                    <td>
+                        <input type="text" name="tcb_late_access_key" id="tcb_late_access_key" value="<?php echo esc_attr($late_cfg['key']); ?>" class="regular-text" style="max-width: 240px; font-weight: bold; letter-spacing: 0.05em;" required />
+                        <p class="description">Letters, numbers, hyphens, or underscores only. Changing this key immediately invalidates older shared links.</p>
+                    </td>
+                </tr>
+                <tr valign="top">
+                    <th scope="row"><label for="tcb_late_min_pickup_date">Earliest Allowed Pickup Date</label></th>
+                    <td>
+                        <input type="date" name="tcb_late_min_pickup_date" id="tcb_late_min_pickup_date" value="<?php echo esc_attr($late_cfg['min_pickup_date']); ?>" min="2026-12-24" max="2026-12-31" />
+                        <p class="description">Prevents extended-link customers from choosing past or sold-out pickup dates (enforced on both the form and server).</p>
+                    </td>
+                </tr>
+                <tr valign="top">
+                    <th scope="row"><label for="tcb_late_access_url">Landing Page Base URL</label></th>
+                    <td>
+                        <input type="url" name="tcb_late_access_url" id="tcb_late_access_url" value="<?php echo esc_attr($late_cfg['base_url']); ?>" class="regular-text" style="width: 100%; max-width: 600px;" required />
+                        <p class="description">The public URL of your Christmas Turkey landing page.</p>
+                    </td>
+                </tr>
+                <tr valign="top">
+                    <th scope="row"><label for="tcb-share-link-preview">Shareable Customer Link</label></th>
+                    <td>
+                        <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
+                            <input type="text" id="tcb-share-link-preview" value="<?php echo esc_attr($late_cfg['share_url']); ?>" class="regular-text" style="width: 100%; max-width: 520px; background:#f8fafc; font-family:monospace;" readonly />
+                            <button type="button" class="button button-secondary" id="tcb-copy-share-link-btn">Copy Link</button>
+                            <span id="tcb-copy-share-link-msg" style="font-weight:700; color:#176b3b;"></span>
+                        </div>
+                        <p class="description">Remember to click <strong>Save All Settings</strong> after enabling or changing the key. Once enabled, FOH staff can also copy this link directly inside the PIN-protected FOH portal.</p>
                     </td>
                 </tr>
             </table>
@@ -1684,6 +1784,40 @@ function tcb_render_settings_page() {
                 $('#tcb-logo-preview').css('width', w + 'px');
             }
         });
+
+        function updateShareLinkPreview() {
+            var base = ($('#tcb_late_access_url').val() || '').trim();
+            var key  = ($('#tcb_late_access_key').val() || '').replace(/[^a-zA-Z0-9_-]/g, '');
+            if (!base || !key) return;
+            try {
+                var u = new URL(base);
+                u.searchParams.set('access', key);
+                u.hash = 'order';
+                $('#tcb-share-link-preview').val(u.toString());
+            } catch (err) {
+                var sep = base.indexOf('?') === -1 ? '?' : '&';
+                $('#tcb-share-link-preview').val(base + sep + 'access=' + encodeURIComponent(key) + '#order');
+            }
+        }
+
+        $('#tcb_late_access_url, #tcb_late_access_key').on('input change', updateShareLinkPreview);
+
+        $('#tcb-copy-share-link-btn').on('click', function(){
+            var val = $('#tcb-share-link-preview').val();
+            if (!val) return;
+            var msgEl = $('#tcb-copy-share-link-msg');
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard.writeText(val).then(function(){
+                    msgEl.text('Copied!');
+                    setTimeout(function(){ msgEl.text(''); }, 3000);
+                });
+            } else {
+                var input = document.getElementById('tcb-share-link-preview');
+                input.select();
+                try { document.execCommand('copy'); msgEl.text('Copied!'); } catch (err) {}
+                setTimeout(function(){ msgEl.text(''); }, 3000);
+            }
+        });
     });
     </script>
     <?php
@@ -1844,129 +1978,52 @@ function tcb_export_orders_csv() {
 }
 
 // ==========================================
-// 5. FRONTEND DATA BRIDGE (JS GLOBALS)
+// 8. AJAX: PUBLIC ONLINE PAYMENT PROCESSOR & LATE ACCESS VERIFIER
 // ==========================================
-add_action('wp_head', 'tcb_inject_frontend_settings');
+add_action('wp_ajax_nopriv_tcb_verify_late_access', 'tcb_ajax_verify_late_access');
+add_action('wp_ajax_tcb_verify_late_access', 'tcb_ajax_verify_late_access');
 
-function tcb_inject_frontend_settings() {
-    $show_promo = get_option('tcb_enable_promo_field', 'yes') === 'yes' ? 'true' : 'false';
-    echo "<script>window.tcbSettings = { showPromo: {$show_promo} };</script>\n";
-}
+function tcb_ajax_verify_late_access() {
+    nocache_headers();
 
-// ==========================================
-// 6. PROMO CODE MANAGEMENT (CPT)
-// ==========================================
-add_action('init', 'tcb_register_promo_cpt');
-
-function tcb_register_promo_cpt() {
-    register_post_type('tcb_promo', array(
-        'labels' => array('name' => 'Promo Codes', 'singular_name' => 'Promo Code', 'add_new' => 'Add New Promo', 'add_new_item' => 'Add New Promo Code', 'edit_item' => 'Edit Promo Code'),
-        'public' => false, 'show_ui' => true, 'show_in_menu'=> 'tcb-turkey-orders', 'supports' => array('title'), 
-    ));
-}
-
-add_action('add_meta_boxes', 'tcb_add_promo_meta_box');
-function tcb_add_promo_meta_box() { add_meta_box('tcb_promo_details', 'Discount Details', 'tcb_render_promo_meta_box', 'tcb_promo', 'normal', 'high'); }
-
-function tcb_render_promo_meta_box($post) {
-    wp_nonce_field('tcb_save_promo_data', 'tcb_promo_nonce');
-    $type = get_post_meta($post->ID, '_promo_type', true) ?: 'fixed';
-    $value = get_post_meta($post->ID, '_promo_value', true) ?: '';
-    ?>
-    <table class="form-table">
-        <tr>
-            <th><label for="promo_type">Discount Type</label></th>
-            <td>
-                <select name="promo_type" id="promo_type">
-                    <option value="fixed" <?php selected($type, 'fixed'); ?>>Fixed Amount (AED)</option>
-                    <option value="percent" <?php selected($type, 'percent'); ?>>Percentage (%)</option>
-                </select>
-            </td>
-        </tr>
-        <tr>
-            <th><label for="promo_value">Discount Value</label></th>
-            <td><input type="number" step="0.01" name="promo_value" id="promo_value" value="<?php echo esc_attr($value); ?>" class="regular-text" required></td>
-        </tr>
-    </table>
-    <?php
-}
-
-add_action('save_post', 'tcb_save_promo_meta');
-function tcb_save_promo_meta($post_id) {
-    if (!isset($_POST['tcb_promo_nonce']) || !wp_verify_nonce($_POST['tcb_promo_nonce'], 'tcb_save_promo_data')) return;
-    if (defined('DOING_AUTOSAVE') && DOING_AUTOSAVE) return;
-    if (!current_user_can('edit_post', $post_id)) return;
-    if (isset($_POST['promo_type'])) { update_post_meta($post_id, '_promo_type', sanitize_text_field($_POST['promo_type'])); }
-    if (isset($_POST['promo_value'])) { update_post_meta($post_id, '_promo_value', floatval($_POST['promo_value'])); }
-}
-
-function tcb_get_valid_promos() {
-    $promos = array();
-    $query = new WP_Query(array('post_type' => 'tcb_promo', 'posts_per_page' => -1, 'post_status' => 'publish'));
-    if ($query->have_posts()) {
-        foreach ($query->posts as $p) {
-            $type = get_post_meta($p->ID, '_promo_type', true);
-            $val = get_post_meta($p->ID, '_promo_value', true);
-            $promos[strtoupper(trim($p->post_title))] = array('type' => $type, 'value' => (float)$val);
-        }
-    }
-    return $promos;
-}
-
-// ==========================================
-// 7. SERVER-SIDE SECURITY & MATH HELPERS
-// ==========================================
-function tcb_verify_checkout_payload($item_name, $base_price, $hash) {
-    return wp_hash($item_name . '|' . $base_price, 'nonce') === $hash;
-}
-
-add_action('wp_ajax_nopriv_tcb_validate_promo', 'tcb_ajax_validate_promo');
-add_action('wp_ajax_tcb_validate_promo', 'tcb_ajax_validate_promo');
-
-function tcb_ajax_validate_promo() {
-    $promo      = isset($_POST['promo']) ? strtoupper(sanitize_text_field($_POST['promo'])) : '';
-    $sets       = isset($_POST['sets']) ? intval($_POST['sets']) : 0;
-    $item_name  = isset($_POST['cb_item_name']) ? sanitize_text_field($_POST['cb_item_name']) : '';
-    $base_price = isset($_POST['cb_base_price']) ? floatval($_POST['cb_base_price']) : 0;
-    $hash       = isset($_POST['cb_price_hash']) ? sanitize_text_field($_POST['cb_price_hash']) : '';
-
-    $is_valid = false;
-    if (!empty($hash)) {
-        $is_valid = tcb_verify_checkout_payload($item_name, $base_price, $hash);
-    } else {
-        $base_price = 600;
-        $is_valid = true;
+    $ip_key   = 'tcb_late_fails_' . md5(tcb_foh_get_client_ip());
+    $failures = (int) get_transient($ip_key);
+    if ($failures >= 20) {
+        wp_send_json_error('Too many invalid attempts. Please try again later.');
     }
 
-    if (empty($promo) || $sets < 1 || !$is_valid) { 
-        wp_send_json_error('Security validation failed.'); 
+    $submitted_key = isset($_POST['access_key']) ? trim(sanitize_text_field(wp_unslash($_POST['access_key']))) : '';
+    if (tcb_is_valid_late_access_key($submitted_key)) {
+        delete_transient($ip_key);
+        $cfg = tcb_get_late_access_config();
+        wp_send_json_success(array(
+            'valid'           => true,
+            'min_pickup_date' => $cfg['min_pickup_date'],
+            'max_pickup_date' => $cfg['max_pickup_date'],
+        ));
     }
 
-    $promos = tcb_get_valid_promos();
-    if (isset($promos[$promo])) {
-        $base_total = $sets * $base_price;
-        $discount_amt = ($promos[$promo]['type'] == 'fixed') ? $promos[$promo]['value'] : ($base_total * ($promos[$promo]['value'] / 100));
-        $discount_amt = min($discount_amt, $base_total);
-        wp_send_json_success(array('code' => $promo, 'discount' => round($discount_amt, 2)));
-    } else {
-        wp_send_json_error('Invalid code.');
-    }
+    set_transient($ip_key, $failures + 1, 15 * MINUTE_IN_SECONDS);
+    wp_send_json_error('Extended booking link is invalid or currently closed.');
 }
 
-// ==========================================
-// 8. AJAX: PUBLIC ONLINE PAYMENT PROCESSOR
-// ==========================================
 add_action('wp_ajax_nopriv_tcb_process_turkey', 'tcb_process_turkey_payment');
 add_action('wp_ajax_tcb_process_turkey', 'tcb_process_turkey_payment');
 
 function tcb_process_turkey_payment() {
-    $item_name  = isset($_POST['cb_item_name']) ? sanitize_text_field($_POST['cb_item_name']) : 'Turkey Takeaway 2026';
-    
+    $item_name     = isset($_POST['cb_item_name']) ? sanitize_text_field($_POST['cb_item_name']) : 'Turkey Takeaway 2026';
+    $late_key      = isset($_POST['cb_late_key']) ? trim(sanitize_text_field(wp_unslash($_POST['cb_late_key']))) : '';
+    $is_late_order = false;
+
     // Enforce Deadline Server-Side for the Public Turkey Campaign (Dubai Time)
     if (strpos(strtolower($item_name), 'turkey') !== false) {
         $deadline_timestamp = strtotime('2026-12-22T23:59:59+04:00');
         if (time() > $deadline_timestamp) {
-            wp_send_json_error('Booking is officially closed. No new orders can be accepted.');
+            if (tcb_is_valid_late_access_key($late_key)) {
+                $is_late_order = true;
+            } else {
+                wp_send_json_error('Booking is officially closed. No new orders can be accepted.');
+            }
         }
     }
 
@@ -1997,6 +2054,17 @@ function tcb_process_turkey_payment() {
         wp_send_json_error('Invalid submission data.');
     }
 
+    // Enforce Earliest Allowed Pickup Date server-side for Extended Link orders
+    if ($is_late_order) {
+        $late_cfg        = tcb_get_late_access_config();
+        $parsed_schedule = tcb_parse_pickup_schedule($date);
+        $raw_pickup_date = $parsed_schedule['raw_date'];
+        if (empty($raw_pickup_date) || $raw_pickup_date < $late_cfg['min_pickup_date'] || $raw_pickup_date > $late_cfg['max_pickup_date']) {
+            $min_label = date('F j, Y', strtotime($late_cfg['min_pickup_date']));
+            wp_send_json_error('Please select an available pickup date between ' . $min_label . ' and December 31, 2026.');
+        }
+    }
+
     $base_total = $sets * $base_price;
     $discount_amt = 0;
     $promos = tcb_get_valid_promos();
@@ -2008,6 +2076,7 @@ function tcb_process_turkey_payment() {
     $final_amount = max(0, $base_total - $discount_amt);
     $local_order_id = 'TCB-' . strtoupper(uniqid());
     $table_name = $wpdb->prefix . 'tcb_transactions';
+    $order_source = $is_late_order ? 'Online - Extended Link' : 'Online';
 
     $wpdb->insert(
         $table_name,
@@ -2024,7 +2093,7 @@ function tcb_process_turkey_payment() {
             'discount_amount' => $discount_amt,
             'amount'          => $final_amount,
             'status'          => 'Pending',
-            'order_source'    => 'Online',
+            'order_source'    => $order_source,
             'is_prepared'     => 0,
             'is_picked_up'    => 0,
             'is_trashed'      => 0
@@ -2490,15 +2559,15 @@ function tcb_ajax_foh_fetch_orders() {
             'picked_up_at_display' => tcb_format_timestamp_display($row['picked_up_at']),
             'notes'                => (string) $row['notes'],
             'order_date'           => date('M j · g:i A', strtotime($row['order_date'])),
-            'order_sort'           => $row['order_date'],
-        );
-    }
+    $late_cfg = tcb_get_late_access_config();
 
     wp_send_json_success(array(
         'token'               => $valid_tok,
         'write_nonce'         => wp_create_nonce('tcb_foh_write_action'),
         'show_channel_tiles'  => (get_option('tcb_enable_foh_channel_tiles', 'yes') === 'yes'),
         'fulfillment_enabled' => (get_option('tcb_enable_foh_fulfillment', 'no') === 'yes'),
+        'late_access_enabled' => $late_cfg['enabled'],
+        'late_access_url'     => $late_cfg['enabled'] ? $late_cfg['share_url'] : '',
         'orders'              => $orders,
         'synced'              => current_time('M j, Y · g:i A'),
     ));
@@ -2898,6 +2967,7 @@ function tcb_render_foh_portal() {
           </div>
           <div class="tcb-foh-top-actions">
             <button type="button" class="tcb-foh-btn tcb-foh-btn--accent" id="tcb-foh-open-add">+ Add Counter Order</button>
+            <button type="button" class="tcb-foh-btn tcb-foh-btn--ghost" id="tcb-foh-copy-link" style="display:none !important;">Copy Customer Link</button>
             <button type="button" class="tcb-foh-btn tcb-foh-btn--ghost" id="tcb-foh-refresh">Refresh</button>
             <button type="button" class="tcb-foh-btn tcb-foh-btn--ghost" onclick="window.print()">Print List</button>
             <button type="button" class="tcb-foh-btn tcb-foh-btn--ghost" id="tcb-foh-logout">Lock</button>
@@ -3101,6 +3171,7 @@ function tcb_render_foh_portal() {
       var pinForm    = document.getElementById('tcb-foh-pin-form');
       var pinInput   = document.getElementById('tcb-foh-pin-input');
       var unlockBtn  = document.getElementById('tcb-foh-unlock-btn');
+      var copyLinkBtn= document.getElementById('tcb-foh-copy-link');
       var errEl      = document.getElementById('tcb-foh-err');
       var toastEl    = document.getElementById('tcb-foh-toast');
 
@@ -3165,6 +3236,7 @@ function tcb_render_foh_portal() {
       var writeNonce         = '';
       var showChannelTiles   = true;
       var fulfillmentEnabled = false;
+      var lateAccessUrl      = '';
       var fAmtEdited         = false;
 
       function esc(str) {
@@ -3206,6 +3278,10 @@ function tcb_render_foh_portal() {
         setTileVisibility(tilePos, showChannelTiles);
         setTileVisibility(tilePrep, fulfillmentEnabled);
         setTileVisibility(tilePick, fulfillmentEnabled);
+
+        if (copyLinkBtn) {
+          copyLinkBtn.style.setProperty('display', lateAccessUrl ? 'inline-flex' : 'none', 'important');
+        }
 
         var count = 2 + (showChannelTiles ? 2 : 0) + (fulfillmentEnabled ? 2 : 0);
         statsWrap.classList.remove('tcb-foh-stats--2', 'tcb-foh-stats--4', 'tcb-foh-stats--6');
@@ -3747,6 +3823,7 @@ function tcb_render_foh_portal() {
               writeNonce         = res.data.write_nonce || '';
               showChannelTiles   = (res.data.show_channel_tiles !== false);
               fulfillmentEnabled = (res.data.fulfillment_enabled === true);
+              lateAccessUrl      = (res.data.late_access_enabled === true && res.data.late_access_url) ? res.data.late_access_url : '';
               allOrders          = res.data.orders || [];
               ordersByRef        = {};
               ordersById         = {};
@@ -3834,9 +3911,31 @@ function tcb_render_foh_portal() {
         if (tok) fetchOrders({ token: tok }, true);
       });
 
+      if (copyLinkBtn) {
+        copyLinkBtn.addEventListener('click', function(){
+          if (!lateAccessUrl) return;
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(lateAccessUrl).then(function(){
+              showToast('Customer extended booking link copied! Ready to paste into WhatsApp.');
+            });
+          } else {
+            var ta = document.createElement('textarea');
+            ta.value = lateAccessUrl;
+            document.body.appendChild(ta);
+            ta.select();
+            try {
+              document.execCommand('copy');
+              showToast('Customer extended booking link copied! Ready to paste into WhatsApp.');
+            } catch (err) {}
+            document.body.removeChild(ta);
+          }
+        });
+      }
+
       document.getElementById('tcb-foh-logout').addEventListener('click', function(){
         sessionStorage.removeItem(storageKey);
-        writeNonce = '';
+        writeNonce    = '';
+        lateAccessUrl = '';
         pinInput.value = '';
         errEl.textContent = '';
         closeAddModal();
