@@ -2,8 +2,8 @@
 /*
 Plugin Name: TCB Custom Checkout Bridge
 Plugin URI: https://github.com/fareed-rifaideen-ecom/tcb-payment-bridge
-Description: Custom checkout bridge with dynamic pricing, CSV exports, Trash/Restore, manual counter entry, Option A optimized order tables, interactive detail cards, Prepared & Picked Up tracking, channel & fulfillment tile toggles, private post-deadline booking link, branded HTML emails, mobile-optimized PIN-protected FOH portal, and deadline enforcement.
-Version: 6.8
+Description: Custom checkout bridge with dynamic pricing, CSV exports, Trash/Restore, manual counter entry, Option A optimized order tables, interactive detail cards, Prepared & Picked Up tracking, channel & fulfillment tile toggles, private post-deadline booking link with Dubai-time date rollover, branded HTML emails, mobile-optimized PIN-protected FOH portal, and deadline enforcement.
+Version: 6.9
 Author: Fareed M Rifaideen
 */
 
@@ -1381,6 +1381,15 @@ function tcb_sanitize_pickup_date($val) {
     return '2026-12-24';
 }
 
+function tcb_get_dubai_tomorrow_date() {
+    try {
+        $dt = new DateTimeImmutable('now', new DateTimeZone('Asia/Dubai'));
+        return $dt->modify('+1 day')->format('Y-m-d');
+    } catch (Exception $e) {
+        return gmdate('Y-m-d', time() + (4 * HOUR_IN_SECONDS) + DAY_IN_SECONDS);
+    }
+}
+
 function tcb_get_late_access_config() {
     $defaults = tcb_get_email_defaults();
     $enabled  = (get_option('tcb_enable_late_access', 'no') === 'yes');
@@ -1389,23 +1398,33 @@ function tcb_get_late_access_config() {
     if (empty($base_url)) {
         $base_url = $defaults['late_access_url'];
     }
-    $min_date  = tcb_sanitize_pickup_date(get_option('tcb_late_min_pickup_date', $defaults['late_min_pickup_date']));
-    $share_url = add_query_arg('access', rawurlencode($key), $base_url) . '#order';
+
+    $saved_min_date = tcb_sanitize_pickup_date(get_option('tcb_late_min_pickup_date', $defaults['late_min_pickup_date']));
+    $max_date       = '2026-12-31';
+    $dubai_tomorrow = tcb_get_dubai_tomorrow_date();
+
+    // Always enforce at least tomorrow (Dubai time) so same-day and past dates are never selectable
+    $effective_min  = ($dubai_tomorrow > $saved_min_date) ? $dubai_tomorrow : $saved_min_date;
+    $is_expired     = ($effective_min > $max_date);
+    $share_url      = add_query_arg('access', rawurlencode($key), $base_url) . '#order';
 
     return array(
-        'enabled'         => $enabled,
-        'key'             => $key,
-        'base_url'        => $base_url,
-        'min_pickup_date' => $min_date,
-        'max_pickup_date' => '2026-12-31',
-        'share_url'       => $share_url,
+        'enabled'               => $enabled,
+        'active'                => ($enabled && !$is_expired),
+        'is_expired'            => $is_expired,
+        'key'                   => $key,
+        'base_url'              => $base_url,
+        'saved_min_pickup_date' => $saved_min_date,
+        'min_pickup_date'       => $effective_min,
+        'max_pickup_date'       => $max_date,
+        'share_url'             => $share_url,
     );
 }
 
 function tcb_is_valid_late_access_key($submitted_key) {
     $cfg       = tcb_get_late_access_config();
     $submitted = trim((string) $submitted_key);
-    if (!$cfg['enabled'] || empty($cfg['key']) || empty($submitted)) {
+    if (!$cfg['active'] || empty($cfg['key']) || empty($submitted)) {
         return false;
     }
     return hash_equals($cfg['key'], $submitted);
@@ -1571,8 +1590,15 @@ function tcb_render_settings_page() {
                 <tr valign="top">
                     <th scope="row"><label for="tcb_late_min_pickup_date">Earliest Allowed Pickup Date</label></th>
                     <td>
-                        <input type="date" name="tcb_late_min_pickup_date" id="tcb_late_min_pickup_date" value="<?php echo esc_attr($late_cfg['min_pickup_date']); ?>" min="2026-12-24" max="2026-12-31" />
-                        <p class="description">Prevents extended-link customers from choosing past or sold-out pickup dates (enforced on both the form and server).</p>
+                        <input type="date" name="tcb_late_min_pickup_date" id="tcb_late_min_pickup_date" value="<?php echo esc_attr($late_cfg['saved_min_pickup_date']); ?>" min="2026-12-24" max="2026-12-31" />
+                        <p class="description">
+                            Same-day and past dates are automatically blocked in Dubai time (<code>Asia/Dubai</code>).
+                            <?php if ($late_cfg['is_expired']) : ?>
+                                <strong style="color:#b32d2e;">Current status: Extended window automatically closed (no future pickup dates left before Dec 31).</strong>
+                            <?php else : ?>
+                                Currently active earliest date: <strong><?php echo esc_html(date('F j, Y', strtotime($late_cfg['min_pickup_date']))); ?></strong>.
+                            <?php endif; ?>
+                        </p>
                     </td>
                 </tr>
                 <tr valign="top">
@@ -2686,8 +2712,8 @@ function tcb_ajax_foh_fetch_orders() {
         'write_nonce'         => wp_create_nonce('tcb_foh_write_action'),
         'show_channel_tiles'  => (get_option('tcb_enable_foh_channel_tiles', 'yes') === 'yes'),
         'fulfillment_enabled' => (get_option('tcb_enable_foh_fulfillment', 'no') === 'yes'),
-        'late_access_enabled' => $late_cfg['enabled'],
-        'late_access_url'     => $late_cfg['enabled'] ? $late_cfg['share_url'] : '',
+        'late_access_enabled' => $late_cfg['active'],
+        'late_access_url'     => $late_cfg['active'] ? $late_cfg['share_url'] : '',
         'orders'              => $orders,
         'synced'              => current_time('M j, Y · g:i A'),
     ));
