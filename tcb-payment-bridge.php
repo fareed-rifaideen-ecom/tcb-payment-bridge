@@ -1978,6 +1978,116 @@ function tcb_export_orders_csv() {
 }
 
 // ==========================================
+// 5. FRONTEND DATA BRIDGE (JS GLOBALS)
+// ==========================================
+add_action('wp_head', 'tcb_inject_frontend_settings');
+
+function tcb_inject_frontend_settings() {
+    $show_promo = get_option('tcb_enable_promo_field', 'yes') === 'yes' ? 'true' : 'false';
+    echo "<script>window.tcbSettings = { showPromo: {$show_promo} };</script>\n";
+}
+
+// ==========================================
+// 6. PROMO CODE MANAGEMENT (CPT)
+// ==========================================
+add_action('init', 'tcb_register_promo_cpt');
+
+function tcb_register_promo_cpt() {
+    register_post_type('tcb_promo', array(
+        'labels' => array('name' => 'Promo Codes', 'singular_name' => 'Promo Code', 'add_new' => 'Add New Promo', 'add_new_item' => 'Add New Promo Code', 'edit_item' => 'Edit Promo Code'),
+        'public' => false, 'show_ui' => true, 'show_in_menu'=> 'tcb-turkey-orders', 'supports' => array('title'), 
+    ));
+}
+
+add_action('add_meta_boxes', 'tcb_add_promo_meta_box');
+function tcb_add_promo_meta_box() { add_meta_box('tcb_promo_details', 'Discount Details', 'tcb_render_promo_meta_box', 'tcb_promo', 'normal', 'high'); }
+
+function tcb_render_promo_meta_box($post) {
+    wp_nonce_field('tcb_save_promo_data', 'tcb_promo_nonce');
+    $type = get_post_meta($post->ID, '_promo_type', true) ?: 'fixed';
+    $value = get_post_meta($post->ID, '_promo_value', true) ?: '';
+    ?>
+    <table class="form-table">
+        <tr>
+            <th><label for="promo_type">Discount Type</label></th>
+            <td>
+                <select name="promo_type" id="promo_type">
+                    <option value="fixed" <?php selected($type, 'fixed'); ?>>Fixed Amount (AED)</option>
+                    <option value="percent" <?php selected($type, 'percent'); ?>>Percentage (%)</option>
+                </select>
+            </td>
+        </tr>
+        <tr>
+            <th><label for="promo_value">Discount Value</label></th>
+            <td><input type="number" step="0.01" name="promo_value" id="promo_value" value="<?php echo esc_attr($value); ?>" class="regular-text" required></td>
+        </tr>
+    </table>
+    <?php
+}
+
+add_action('save_post', 'tcb_save_promo_meta');
+function tcb_save_promo_meta($post_id) {
+    if (!isset($_POST['tcb_promo_nonce']) || !wp_verify_nonce($_POST['tcb_promo_nonce'], 'tcb_save_promo_data')) return;
+    if (defined('DOING_AUTOSAVE') && DOING_AUTOSAVE) return;
+    if (!current_user_can('edit_post', $post_id)) return;
+    if (isset($_POST['promo_type'])) { update_post_meta($post_id, '_promo_type', sanitize_text_field($_POST['promo_type'])); }
+    if (isset($_POST['promo_value'])) { update_post_meta($post_id, '_promo_value', floatval($_POST['promo_value'])); }
+}
+
+function tcb_get_valid_promos() {
+    $promos = array();
+    $query = new WP_Query(array('post_type' => 'tcb_promo', 'posts_per_page' => -1, 'post_status' => 'publish'));
+    if ($query->have_posts()) {
+        foreach ($query->posts as $p) {
+            $type = get_post_meta($p->ID, '_promo_type', true);
+            $val = get_post_meta($p->ID, '_promo_value', true);
+            $promos[strtoupper(trim($p->post_title))] = array('type' => $type, 'value' => (float)$val);
+        }
+    }
+    return $promos;
+}
+
+// ==========================================
+// 7. SERVER-SIDE SECURITY & MATH HELPERS
+// ==========================================
+function tcb_verify_checkout_payload($item_name, $base_price, $hash) {
+    return wp_hash($item_name . '|' . $base_price, 'nonce') === $hash;
+}
+
+add_action('wp_ajax_nopriv_tcb_validate_promo', 'tcb_ajax_validate_promo');
+add_action('wp_ajax_tcb_validate_promo', 'tcb_ajax_validate_promo');
+
+function tcb_ajax_validate_promo() {
+    $promo      = isset($_POST['promo']) ? strtoupper(sanitize_text_field($_POST['promo'])) : '';
+    $sets       = isset($_POST['sets']) ? intval($_POST['sets']) : 0;
+    $item_name  = isset($_POST['cb_item_name']) ? sanitize_text_field($_POST['cb_item_name']) : '';
+    $base_price = isset($_POST['cb_base_price']) ? floatval($_POST['cb_base_price']) : 0;
+    $hash       = isset($_POST['cb_price_hash']) ? sanitize_text_field($_POST['cb_price_hash']) : '';
+
+    $is_valid = false;
+    if (!empty($hash)) {
+        $is_valid = tcb_verify_checkout_payload($item_name, $base_price, $hash);
+    } else {
+        $base_price = 600;
+        $is_valid = true;
+    }
+
+    if (empty($promo) || $sets < 1 || !$is_valid) { 
+        wp_send_json_error('Security validation failed.'); 
+    }
+
+    $promos = tcb_get_valid_promos();
+    if (isset($promos[$promo])) {
+        $base_total = $sets * $base_price;
+        $discount_amt = ($promos[$promo]['type'] == 'fixed') ? $promos[$promo]['value'] : ($base_total * ($promos[$promo]['value'] / 100));
+        $discount_amt = min($discount_amt, $base_total);
+        wp_send_json_success(array('code' => $promo, 'discount' => round($discount_amt, 2)));
+    } else {
+        wp_send_json_error('Invalid code.');
+    }
+}
+
+// ==========================================
 // 8. AJAX: PUBLIC ONLINE PAYMENT PROCESSOR & LATE ACCESS VERIFIER
 // ==========================================
 add_action('wp_ajax_nopriv_tcb_verify_late_access', 'tcb_ajax_verify_late_access');
@@ -2559,6 +2669,10 @@ function tcb_ajax_foh_fetch_orders() {
             'picked_up_at_display' => tcb_format_timestamp_display($row['picked_up_at']),
             'notes'                => (string) $row['notes'],
             'order_date'           => date('M j · g:i A', strtotime($row['order_date'])),
+            'order_sort'           => $row['order_date'],
+        );
+    }
+
     $late_cfg = tcb_get_late_access_config();
 
     wp_send_json_success(array(
